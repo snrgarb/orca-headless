@@ -14,7 +14,13 @@ use crate::registry::HandlerContext;
 
 use super::store_error;
 
-/// The exact line stock's `Q7n` produces for one mailbox.
+/// The exact line stock's `Q7n` produces for one mailbox, framed the way stock
+/// injects it into an agent terminal.
+///
+/// `Q7n` itself wraps the text in newlines; stock's prompt writer flattens any
+/// control character to a space and appends one (`zFs`), so inside the
+/// bracketed paste the line starts and ends with a space, not a newline. A
+/// newline in a plain-shell coordinator would submit the backticks early.
 ///
 /// `mailbox` is the address mail is waiting at; `run:<id>` scopes the command
 /// to that Run, matching stock's `ATs`. `terminal` is the handle to read, which
@@ -38,7 +44,7 @@ pub(crate) fn wake_line(
     if let Some(terminal) = terminal {
         command.push_str(&format!(" --terminal {terminal}"));
     }
-    format!("\nYou have {count} orchestration {noun}{ids}. Run `{command}`.\n")
+    format!(" You have {count} orchestration {noun}{ids}. Run `{command}`. ")
 }
 
 /// The bytes an agent TUI expects for injected text: bracketed paste, then a
@@ -96,7 +102,7 @@ mod tests {
     fn the_wake_line_matches_stock() {
         assert_eq!(
             wake_line(1, None, Some("term_abc"), &[]),
-            "\nYou have 1 orchestration message. Run `orca orchestration check --terminal term_abc`.\n"
+            " You have 1 orchestration message. Run `orca orchestration check --terminal term_abc`. "
         );
     }
 
@@ -109,7 +115,15 @@ mod tests {
                 Some("term_abc"),
                 &["msg_1".to_owned(), "msg_2".to_owned()]
             ),
-            "\nYou have 2 orchestration messages (msg_1, msg_2). Run `orca orchestration check --run run_1 --terminal term_abc`.\n"
+            " You have 2 orchestration messages (msg_1, msg_2). Run `orca orchestration check --run run_1 --terminal term_abc`. "
         );
+    }
+
+    #[test]
+    fn the_injected_prompt_has_no_bare_newline() {
+        // A newline inside a plain shell's prompt would submit the backticks
+        // before the agent can read them; the payload is one flattened line.
+        let payload = agent_prompt_payload(&wake_line(1, None, Some("term_abc"), &[]));
+        assert!(!payload.contains(&b'\n'), "{payload:?}");
     }
 }

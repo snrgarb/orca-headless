@@ -75,8 +75,10 @@ pub async fn serve(config: Config) -> Result<()> {
         endpoint: socket_path.to_string_lossy().into_owned(),
     }];
 
-    let orchestration = std::sync::Arc::new(crate::orchestration::Hub::new());
-    let registry = Registry::with_builtin(&HandlerContext {
+    let orchestration = std::sync::Arc::new(crate::orchestration::Hub::with_auto_release(
+        std::time::Duration::from_secs(config.server.auto_release_seconds),
+    ));
+    let context = HandlerContext {
         runtime_id: info.runtime_id.clone(),
         machine_name: info.machine_name.clone(),
         app_version: info.app_version.clone(),
@@ -86,10 +88,11 @@ pub async fn serve(config: Config) -> Result<()> {
         hooks: hooks.clone(),
         orchestration: orchestration.clone(),
         ptyd_systemd_scope: config.server.ptyd_systemd_scope,
-    });
+    };
+    let registry = Registry::with_builtin(&context);
     // The monitor only signals from the store; it never owns a worker's
     // terminal, and it is aborted with the runtime process.
-    crate::orchestration::monitor::spawn(data_dir.clone(), orchestration.clone());
+    crate::orchestration::monitor::spawn(context);
 
     let websocket = match &config.websocket {
         Some(section) => Some(

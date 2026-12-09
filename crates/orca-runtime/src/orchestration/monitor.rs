@@ -7,8 +7,6 @@
 //! Dispatch open and its Task still dispatched. The monitor never kills
 //! anything and never invents a worker report.
 
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use orca_ptyd::client::Client;
@@ -17,18 +15,10 @@ use orca_store::rusqlite::Connection;
 use orca_store::Store;
 use serde_json::json;
 
-use super::hub::Hub;
+use crate::registry::HandlerContext;
+
 use super::store_error;
 use super::wake;
-
-fn open_store(data_dir: &std::path::Path) -> Result<Store, orca_proto::RpcError> {
-    Store::open_in(data_dir).map_err(|error| {
-        orca_proto::RpcError::new(
-            orca_proto::codes::INTERNAL_ERROR,
-            format!("could not open the runtime store: {error}"),
-        )
-    })
-}
 
 const TICK: Duration = Duration::from_secs(1);
 /// How long an agent may sit at rest before the coordinator is told, stock's
@@ -36,13 +26,34 @@ const TICK: Duration = Duration::from_secs(1);
 const IDLE_GRACE_MS: i64 = 1_500;
 
 /// Start the monitor. It lives as long as the runtime process.
-pub fn spawn(data_dir: PathBuf, hub: Arc<Hub>) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(TICK).await;
-            let _ = tick(&data_dir, &hub).await;
+///
+/// It runs on its own thread because a rusqlite `Connection` is not `Send`: the
+/// thread opens the store once and keeps it, instead of reopening (and running
+/// migrations on) the database every second.
+pub fn spawn(context: HandlerContext) {
+    let _ = std::thread::Builder::new()
+        .name("orca-orchestration-monitor".into())
+        .spawn(move || run(context));
+}
+
+fn run(context: HandlerContext) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let mut store: Option<Store> = None;
+    loop {
+        std::thread::sleep(TICK);
+        if store.is_none() {
+            store = Store::open_in(&context.data_dir).ok();
         }
-    });
+        let Some(store) = store.as_ref() else {
+            continue;
+        };
+        let _ = runtime.block_on(tick(&context, store));
+    }
 }
 
 /// Why a worker stopped talking, in stock's terms.
@@ -70,8 +81,33 @@ impl StopReason {
     }
 }
 
-async fn tick(data_dir: &std::path::Path, hub: &Hub) -> Result<(), orca_proto::RpcError> {
-    let Ok(daemon) = Client::connect(data_dir).await else {
+async fn tick(context: &HandlerContext, store: &Store) -> Result<(), orca_proto::RpcError> {
+    let (active, due) = {
+        let connection = store.connection();
+        (
+            orchestration::active_dispatches(connection).map_err(store_error)?,
+            orchestration::due_auto_releases(connection, crate::time::now_millis())
+                .map_err(store_error)?,
+        )
+    };
+
+    // A settled, unkept worker's terminal closes through the same release path
+    // the CLI uses, once its persisted deadline has passed.
+    let delay_ms = context.orchestration.auto_release().as_millis() as i64;
+    for dispatch_id in due {
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "dispatch".to_owned(),
+            serde_json::Value::String(dispatch_id),
+        );
+        let _ = super::workers::release(context.clone(), params).await;
+    }
+
+    // Nothing is running: do not even talk to the PTY daemon.
+    if active.is_empty() {
+        return Ok(());
+    }
+    let Ok(daemon) = Client::connect(&context.data_dir).await else {
         // No daemon means no PTY to inspect; hooks still settle workers.
         return Ok(());
     };
@@ -80,13 +116,9 @@ async fn tick(data_dir: &std::path::Path, hub: &Hub) -> Result<(), orca_proto::R
         Err(_) => return Ok(()),
     };
 
-    // One connection for the whole tick: the old code opened a fresh SQLite
-    // handle per Dispatch, every second.
     let mut wakes = Vec::new();
     {
-        let store = open_store(data_dir)?;
         let connection = store.connection();
-        let active = orchestration::active_dispatches(connection).map_err(store_error)?;
         for dispatch in active {
             // A hook may have settled it since the list was read.
             let Some(dispatch) =
@@ -100,8 +132,8 @@ async fn tick(data_dir: &std::path::Path, hub: &Hub) -> Result<(), orca_proto::R
             let Some(reason) = inspect(connection, &dispatch, &ptys)? else {
                 continue;
             };
-            if let Some(recipient) = act(connection, &dispatch, reason)? {
-                if let Some(wake) = wake_target(hub, connection, &recipient) {
+            if let Some(recipient) = act(connection, &dispatch, reason, delay_ms)? {
+                if let Some(wake) = wake_target(context, connection, &recipient) {
                     wakes.push(wake);
                 }
             }
@@ -210,10 +242,14 @@ fn act(
     connection: &Connection,
     dispatch: &DispatchRow,
     reason: StopReason,
+    auto_release_ms: i64,
 ) -> Result<Option<String>, orca_proto::RpcError> {
+    // Dedupe only the idle ("finished") escalation: a worker that idled once
+    // must not be mailed about every tick. A proven exit is a new fact with no
+    // turn, and always settles the Dispatch even after an earlier escalation.
     let already = orchestration::has_message_of_type(connection, &dispatch.id, "escalation")
         .map_err(store_error)?;
-    if already {
+    if already && matches!(reason, StopReason::Finished) {
         return Ok(None);
     }
     let now = crate::time::now_millis();
@@ -238,6 +274,15 @@ fn act(
         .to_string();
         orchestration::set_task_status(connection, &dispatch.task_id, "ready", Some(&result), now)
             .map_err(store_error)?;
+        if !dispatch.keep_open {
+            orchestration::set_dispatch_auto_release_at(
+                connection,
+                &dispatch.id,
+                Some(now.saturating_add(auto_release_ms)),
+                now,
+            )
+            .map_err(store_error)?;
+        }
     }
 
     let recipient = dispatch.creator_handle.clone().or_else(|| {
@@ -283,7 +328,11 @@ fn act(
 ///
 /// Only an agent terminal is woken: the line contains a backtick command, so
 /// typing it into a plain shell would execute it.
-fn wake_target(hub: &Hub, connection: &Connection, recipient: &str) -> Option<(String, String)> {
+fn wake_target(
+    context: &HandlerContext,
+    connection: &Connection,
+    recipient: &str,
+) -> Option<(String, String)> {
     // A worker terminal must not be woken mid-task; only a coordinator is.
     if orchestration::dispatch_for_terminal(connection, recipient)
         .ok()
@@ -296,7 +345,7 @@ fn wake_target(hub: &Hub, connection: &Connection, recipient: &str) -> Option<(S
         Ok(Some(agent)) if agent.status != "exited" => {}
         _ => return None,
     }
-    if !hub.claim_wake(recipient) {
+    if !context.orchestration.claim_wake(recipient) {
         return None;
     }
     let terminal = orca_store::terminals::find(connection, recipient)

@@ -231,7 +231,8 @@ where
         .map(str::to_owned);
 
     if let Some(request_id) = request_id.as_deref() {
-        if let Some(outcome) = lookup_request(context, request_id, method)? {
+        let hash = params_hash(&params);
+        if let Some(outcome) = lookup_request(context, request_id, method, &hash)? {
             match outcome {
                 StoredOutcome::Completed(value) => return Ok(value),
                 StoredOutcome::Failed(error) => return Err(error),
@@ -253,6 +254,7 @@ where
                 store.connection(),
                 request_id,
                 method,
+                &params_hash(&params),
                 crate::time::now_millis(),
             )
             .map_err(store_error)?
@@ -260,7 +262,9 @@ where
         if !opened {
             // A concurrent caller inserted the row between our read and the
             // `INSERT OR IGNORE`; re-read so a method mismatch is still caught.
-            if let Some(outcome) = lookup_request(context, request_id, method)? {
+            if let Some(outcome) =
+                lookup_request(context, request_id, method, &params_hash(&params))?
+            {
                 match outcome {
                     StoredOutcome::Completed(value) => return Ok(value),
                     StoredOutcome::Failed(error) => return Err(error),
@@ -302,14 +306,53 @@ enum StoredOutcome {
     Pending,
 }
 
-/// Read a stored receipt, checking that the method matches.
+/// A stable hash of a mutation's params, for replay comparison.
 ///
-/// Stock hashes the params too; without a params column this build compares the
-/// method, which catches a request id reused across different mutations.
+/// Stock hashes the canonical params too: the same request id reused with
+/// different input is `request_mismatch`, not a replay. Keys are sorted so the
+/// hash does not depend on the JSON object's insertion order.
+fn params_hash(params: &Map<String, Value>) -> String {
+    fn canonical(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let fields: Vec<String> = keys
+                    .into_iter()
+                    .map(|key| {
+                        format!(
+                            "{:?}:{}",
+                            key,
+                            map.get(key).map(canonical).unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", fields.join(","))
+            }
+            Value::Array(items) => {
+                let items: Vec<String> = items.iter().map(canonical).collect();
+                format!("[{}]", items.join(","))
+            }
+            other => serde_json::to_string(other).unwrap_or_default(),
+        }
+    }
+    // FNV-1a is spelled out here because the receipt is persisted: the hash
+    // must stay identical across releases, which `DefaultHasher` does not
+    // promise.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical(&Value::Object(params.clone())).as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Read a stored receipt, checking that the method and params match.
 fn lookup_request(
     context: &HandlerContext,
     request_id: &str,
     method: &str,
+    params_hash: &str,
 ) -> Result<Option<StoredOutcome>, RpcError> {
     let store = open_store(context)?;
     let Some(row) = orca_store::orchestration::find_request(store.connection(), request_id)
@@ -318,6 +361,13 @@ fn lookup_request(
         return Ok(None);
     };
     if row.method != method {
+        return Err(request_mismatch(request_id));
+    }
+    if row
+        .params_hash
+        .as_deref()
+        .is_some_and(|stored| stored != params_hash)
+    {
         return Err(request_mismatch(request_id));
     }
     Ok(Some(match row.state.as_str() {

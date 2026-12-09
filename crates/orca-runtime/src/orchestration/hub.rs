@@ -12,6 +12,8 @@ use tokio::sync::watch;
 
 /// The debounce window between two wake-up lines in the same terminal.
 const WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Stock arms auto-release 2 minutes after a worker settles (`TWe = 2*6e4`).
+const DEFAULT_AUTO_RELEASE: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub struct Hub {
@@ -20,6 +22,7 @@ pub struct Hub {
     /// read and its sleep is still seen.
     generation: watch::Sender<u64>,
     last_wake: Mutex<HashMap<String, i64>>,
+    auto_release: Duration,
 }
 
 impl Default for Hub {
@@ -28,6 +31,7 @@ impl Default for Hub {
         Self {
             generation,
             last_wake: Mutex::new(HashMap::new()),
+            auto_release: DEFAULT_AUTO_RELEASE,
         }
     }
 }
@@ -35,6 +39,19 @@ impl Default for Hub {
 impl Hub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A hub whose settled workers auto-release after `delay`.
+    pub fn with_auto_release(delay: Duration) -> Self {
+        Self {
+            auto_release: delay,
+            ..Self::default()
+        }
+    }
+
+    /// How long a settled, unkept worker may stay open.
+    pub fn auto_release(&self) -> Duration {
+        self.auto_release
     }
 
     /// Tell every `check --wait` that the mailbox may have changed.

@@ -109,6 +109,7 @@ pub async fn dispatch(
         keep_open: false,
         outcome: None,
         error: None,
+        auto_release_at: None,
         created_at: now,
         updated_at: now,
     };

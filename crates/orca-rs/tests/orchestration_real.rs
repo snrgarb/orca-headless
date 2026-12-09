@@ -26,8 +26,13 @@ use serde_json::{json, Value};
 // ---------------------------------------------------------------------------
 
 fn spawn_runtime(harness: &mut Harness, fakes: &Path) -> Result<()> {
+    spawn_runtime_with_args(harness, fakes, &[])
+}
+
+/// Like [`spawn_runtime`], with extra `serve` arguments (a config file, say).
+fn spawn_runtime_with_args(harness: &mut Harness, fakes: &Path, args: &[&str]) -> Result<()> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_orca-rs"));
-    command.arg("serve");
+    command.arg("serve").args(args);
     let ptyd = Path::new(env!("CARGO_BIN_EXE_orca-rs")).with_file_name("orca-ptyd");
     let mut env = vec![(
         "PATH".to_string(),
@@ -108,6 +113,11 @@ fn shell_single_quote(path: &Path) -> String {
 const FAKE_AGENT: &str = r#"#!/bin/sh
 # A fake orchestration worker for orca-rs tests. Never a real agent binary.
 echo "FAKE-AGENT claude ready"
+# Real terminal panes export ORCA_PANE_KEY, and the stock CLI reads it to bind a
+# worker_done to its assignee. Record it so the test can prove the binding.
+if [ -n "${ORCA_PANE_KEY:-}" ] && [ -n "${ORCA_TERMINAL_HANDLE:-}" ]; then
+  printf '%s' "$ORCA_PANE_KEY" > "$ORCA_USER_DATA_PATH/fake-pane-$ORCA_TERMINAL_HANDLE"
+fi
 text=""
 intask=0
 while IFS= read -r line; do
@@ -124,7 +134,8 @@ echo "WORKER task=$task dispatch=$disp"
 
 cli() {
   env -i PATH=/usr/bin:/bin HOME="$HOME" ORCA_USER_DATA_PATH="$ORCA_USER_DATA_PATH" \
-    ORCA_TERMINAL_HANDLE="$ORCA_TERMINAL_HANDLE" @NODE@ @JS@ "$@"
+    ORCA_TERMINAL_HANDLE="$ORCA_TERMINAL_HANDLE" ORCA_PANE_KEY="${ORCA_PANE_KEY:-}" \
+    @NODE@ @JS@ "$@"
 }
 
 # Report a hook the way the managed hook script does, so the runtime sees the
@@ -161,6 +172,12 @@ if [ "$mode" = "ask" ]; then
     n=$((n+1))
   done
   send_done
+fi
+# Go idle (escalated by the monitor), then exit as soon as the test says so.
+if [ "$mode" = "idle-wait" ]; then
+  hook '{"hook_event_name":"Stop"}'
+  while [ ! -f "$ORCA_USER_DATA_PATH/fake-exit" ]; do sleep 0.2; done
+  exit 0
 fi
 if [ "$mode" = "sleep" ]; then sleep 120; fi
 while IFS= read -r line; do :; done
@@ -292,6 +309,24 @@ fn string_at<'a>(value: &'a Value, pointer: &str) -> Result<&'a str> {
         .pointer(pointer)
         .and_then(Value::as_str)
         .with_context(|| format!("{pointer} is not a string in {value}"))
+}
+
+/// The pane key the runtime injected into a fake worker's terminal.
+///
+/// The fake records `ORCA_PANE_KEY` at startup; a real terminal carries the
+/// same variable, and the stock CLI reads it to bind a `worker_done`.
+fn pane_key_for(harness: &Harness, handle: &str) -> Result<String> {
+    let path = harness.data_dir().join(format!("fake-pane-{handle}"));
+    let found = wait_until(Duration::from_secs(20), || {
+        Ok(std::fs::read_to_string(&path)
+            .ok()
+            .filter(|text| !text.is_empty())
+            .map(Value::String))
+    })?;
+    found
+        .as_str()
+        .map(str::to_owned)
+        .context("the fake worker recorded no pane key")
 }
 
 fn run_create(harness: &Harness, fixture: &Fixture, objective: &str) -> Result<String> {
@@ -837,6 +872,71 @@ fn tc09e_an_idle_worker_is_reported_but_left_running() -> Result<()> {
 }
 
 #[test]
+fn tc09n_an_idle_worker_that_then_exits_fails_its_dispatch() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "idle-wait")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "idle then exit")?;
+    let task = task_create(
+        &harness,
+        &fixture,
+        "Go idle, then exit without reporting.",
+        "Idle exit",
+    )?;
+    let started = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-start",
+            "--task",
+            &task,
+            "--agent",
+            "claude",
+            "--worktree",
+            &format!("id:{}", fixture.worktree_id),
+            "--from",
+            &fixture.coordinator,
+            "--timeout-ms",
+            "30000",
+            "--json",
+        ],
+    )?;
+    let dispatch = string_at(&started, "/dispatchId")?.to_owned();
+
+    // The first turn ends and the coordinator is told, exactly as in TC-09e.
+    wait_until(Duration::from_secs(20), || {
+        Ok((escalations_for(&harness, &fixture, &dispatch)? == 1).then_some(Value::Null))
+    })?;
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    assert_eq!(shown["state"], "running", "{shown}");
+
+    // Now the process really ends. The earlier escalation must not hide the
+    // exit: the Dispatch fails and the Task returns to `ready`.
+    std::fs::write(harness.data_dir().join("fake-exit"), "")?;
+    let failed = wait_worker_state(&harness, &dispatch, &["failed"], Duration::from_secs(25))?;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(task_status(&harness, &fixture, &task)?, "ready");
+    Ok(())
+}
+
+#[test]
 fn tc09e_a_worker_waiting_on_its_question_is_not_escalated() -> Result<()> {
     let mut harness = Harness::new()?;
     if !harness.cli_available() {
@@ -982,6 +1082,8 @@ fn tc09f_worker_done_is_bound_to_the_assignee_and_replayed_without_writes() -> R
             .map_err(|error| anyhow::anyhow!("send failed: {error}"))
     };
 
+    let pane_key = pane_key_for(&harness, &handle)?;
+
     // A different terminal cannot report for the assignee.
     let wrong_sender = send(&fixture.coordinator, json!({}))?;
     assert_eq!(
@@ -989,6 +1091,19 @@ fn tc09f_worker_done_is_bound_to_the_assignee_and_replayed_without_writes() -> R
         "{wrong_sender}"
     );
     assert_eq!(wrong_sender["lifecycle"]["code"], "sender_not_assignee");
+
+    // The assignee handle alone is public in worker-list, so it is not proof:
+    // with no sender pane key the report is refused (the live forgery).
+    let forged = send(&handle, json!({}))?;
+    assert_eq!(forged["lifecycle"]["action"], "rejected", "{forged}");
+    assert_eq!(forged["lifecycle"]["code"], "sender_not_assignee");
+    assert!(
+        !forged["lifecycle"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&pane_key),
+        "the rejection must not echo the assignee pane key: {forged}"
+    );
 
     // The assignee handle with the wrong pane is refused too.
     let wrong_pane = send(&handle, json!({ "senderPaneKey": "pane-not-this-worker" }))?;
@@ -1005,14 +1120,15 @@ fn tc09f_worker_done_is_bound_to_the_assignee_and_replayed_without_writes() -> R
         .map_err(|error| anyhow::anyhow!("send failed: {error}"))?;
     assert_eq!(invalid["lifecycle"]["code"], "invalid_outcome");
 
-    // The assignee settles it.
-    let settled = send(&handle, json!({}))?;
+    // The assignee settles it when it proves its pane.
+    let proof = json!({ "senderPaneKey": pane_key.clone() });
+    let settled = send(&handle, proof.clone())?;
     assert_eq!(settled["lifecycle"]["action"], "settled", "{settled}");
     assert_eq!(settled["lifecycle"]["outcome"], "succeeded");
     assert_eq!(settled["lifecycle"]["duplicate"], false);
 
     // The same report again is a no-op, not an error.
-    let duplicate = send(&handle, json!({}))?;
+    let duplicate = send(&handle, proof.clone())?;
     assert_eq!(duplicate["lifecycle"]["action"], "settled", "{duplicate}");
     assert_eq!(duplicate["lifecycle"]["duplicate"], true);
 
@@ -1071,6 +1187,26 @@ fn tc09f_worker_done_is_bound_to_the_assignee_and_replayed_without_writes() -> R
     .err()
     .context("send to a missing dispatch must fail")?;
     assert_eq!(missing["code"], "dispatch_not_found", "{missing}");
+
+    // Releasing a settled worker closes it; a late repeat of the same report is
+    // still the same settlement, not `inactive_dispatch`.
+    let released = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-release",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    assert_eq!(released["state"], "released", "{released}");
+    let after_release = send(&handle, proof)?;
+    assert_eq!(
+        after_release["lifecycle"]["action"], "settled",
+        "{after_release}"
+    );
+    assert_eq!(after_release["lifecycle"]["duplicate"], true);
     Ok(())
 }
 
@@ -1278,6 +1414,7 @@ fn tc09i_a_task_with_another_active_dispatch_refuses_a_report() -> Result<()> {
     let (first, first_handle) = start(&fixture.coordinator)?;
     let (second, _) = start(&fixture.coordinator)?;
     assert_ne!(first, second);
+    let first_pane = pane_key_for(&harness, &first_handle)?;
 
     // The older Dispatch reports while the newer one is still live, so the
     // Task already has an active supervised Dispatch. Stock refuses the report.
@@ -1286,6 +1423,7 @@ fn tc09i_a_task_with_another_active_dispatch_refuses_a_report() -> Result<()> {
         "orchestration.send",
         json!({
             "from": first_handle,
+            "senderPaneKey": first_pane,
             "type": "worker_done",
             "payload": {
                 "taskId": task,
@@ -1513,6 +1651,35 @@ fn tc09d_a_replayed_mutation_returns_the_stored_result_once() -> Result<()> {
     assert_eq!(
         started, 1,
         "a replay must not launch a second worker: {listed}"
+    );
+
+    // A different Task under the same request id is a mismatch, not a replay:
+    // no second worker may launch from a reused id.
+    let other_task = task_create(&harness, &fixture, "A different task.", "Other")?;
+    let mut reused = contract();
+    reused["orchestrationRequestId"] = json!(request);
+    let param_mismatch = raw(
+        &harness,
+        "orchestration.workerStart",
+        json!({
+            "task": other_task,
+            "agent": "claude",
+            "worktree": worktree,
+            "from": fixture.coordinator,
+        }),
+        reused,
+    )?
+    .err()
+    .context("the same request id with different params must fail")?;
+    assert_eq!(
+        param_mismatch["code"], "request_mismatch",
+        "{param_mismatch}"
+    );
+    let listed = orca(&harness, &["orchestration", "worker-list", "--json"])?;
+    assert_eq!(
+        listed["workers"].as_array().map(Vec::len),
+        Some(1),
+        "the mismatched request must launch nothing: {listed}"
     );
     Ok(())
 }
@@ -1987,4 +2154,190 @@ fn task_status(harness: &Harness, fixture: &Fixture, task: &str) -> Result<Strin
         .and_then(|rows| rows.iter().find(|row| row["id"] == task))
         .with_context(|| format!("task {task} is still listed: {tasks}"))?;
     Ok(row["status"].as_str().unwrap_or_default().to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Auto-release (stock's `auto_release_at = settle + 2 min`)
+// ---------------------------------------------------------------------------
+
+/// Point the runtime at a config with a short auto-release delay.
+fn auto_release_args(harness: &Harness, seconds: u64) -> Result<(PathBuf, String)> {
+    let path = harness.data_dir().join("auto-release.toml");
+    std::fs::write(
+        &path,
+        format!("[server]\nauto_release_seconds = {seconds}\n"),
+    )?;
+    let text = path.display().to_string();
+    Ok((path, text))
+}
+
+/// Start a fake worker on the fixture's existing worktree.
+fn start_worker(
+    harness: &Harness,
+    fixture: &Fixture,
+    spec: &str,
+    keep_open: bool,
+) -> Result<String> {
+    let task = task_create(harness, fixture, spec, "Auto release")?;
+    let worktree = format!("id:{}", fixture.worktree_id);
+    let mut args = vec![
+        "orchestration",
+        "worker-start",
+        "--task",
+        &task,
+        "--agent",
+        "claude",
+        "--worktree",
+        &worktree,
+        "--from",
+        &fixture.coordinator,
+        "--timeout-ms",
+        "30000",
+    ];
+    if keep_open {
+        args.push("--keep-open");
+    }
+    args.push("--json");
+    let started = orca(harness, &args)?;
+    Ok(string_at(&started, "/dispatchId")?.to_owned())
+}
+
+fn wait_worker_state(
+    harness: &Harness,
+    dispatch: &str,
+    states: &[&str],
+    timeout: Duration,
+) -> Result<Value> {
+    wait_until(timeout, || {
+        let value = orca(
+            harness,
+            &[
+                "orchestration",
+                "worker-show",
+                "--dispatch",
+                dispatch,
+                "--json",
+            ],
+        )?;
+        Ok(states
+            .contains(&value["state"].as_str().unwrap_or_default())
+            .then_some(value))
+    })
+}
+
+#[test]
+fn tc09j_auto_release_closes_a_settled_worker() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "done")?;
+    let (_config, config_path) = auto_release_args(&harness, 2)?;
+    spawn_runtime_with_args(&mut harness, &fakes, &["--config", &config_path])?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "auto release")?;
+    let dispatch = start_worker(&harness, &fixture, "Finish, then be closed.", false)?;
+
+    // Settles first, then its terminal is closed without a worker-release.
+    let shown = wait_worker_state(&harness, &dispatch, &["released"], Duration::from_secs(20))?;
+    assert_eq!(shown["state"], "released", "{shown}");
+    assert_eq!(shown["terminalState"], "released", "{shown}");
+    Ok(())
+}
+
+#[test]
+fn tc09k_keep_open_skips_auto_release() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "done")?;
+    let (_config, config_path) = auto_release_args(&harness, 2)?;
+    spawn_runtime_with_args(&mut harness, &fakes, &["--config", &config_path])?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "keep open")?;
+    let dispatch = start_worker(&harness, &fixture, "Stay open for the user.", true)?;
+
+    wait_worker_state(&harness, &dispatch, &["completed"], Duration::from_secs(20))?;
+    // Twice the deadline later it is still retained, not closed.
+    std::thread::sleep(Duration::from_secs(5));
+    let shown = wait_worker_state(&harness, &dispatch, &["completed"], Duration::from_secs(1))?;
+    assert_eq!(shown["state"], "completed", "{shown}");
+    assert_eq!(shown["terminalState"], "retained", "{shown}");
+    assert_eq!(shown["autoReleaseAt"], Value::Null, "{shown}");
+    Ok(())
+}
+
+#[test]
+fn tc09l_retain_after_settle_cancels_auto_release() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "done")?;
+    let (_config, config_path) = auto_release_args(&harness, 5)?;
+    spawn_runtime_with_args(&mut harness, &fakes, &["--config", &config_path])?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "retain")?;
+    let dispatch = start_worker(&harness, &fixture, "Retain me after settling.", false)?;
+
+    let shown = wait_worker_state(&harness, &dispatch, &["completed"], Duration::from_secs(20))?;
+    assert_ne!(shown["autoReleaseAt"], Value::Null, "{shown}");
+    let retained = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-retain",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    assert_eq!(retained["state"], "retained", "{retained}");
+
+    // Past the original deadline, the retained worker stays open.
+    std::thread::sleep(Duration::from_secs(7));
+    let shown = wait_worker_state(&harness, &dispatch, &["completed"], Duration::from_secs(1))?;
+    assert_eq!(shown["state"], "completed", "{shown}");
+    assert_eq!(shown["terminalState"], "retained", "{shown}");
+    Ok(())
+}
+
+#[test]
+fn tc09m_auto_release_survives_a_runtime_restart() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "done")?;
+    let (_config, config_path) = auto_release_args(&harness, 6)?;
+    spawn_runtime_with_args(&mut harness, &fakes, &["--config", &config_path])?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "restart release")?;
+    let dispatch = start_worker(&harness, &fixture, "Survive a restart.", false)?;
+    wait_worker_state(&harness, &dispatch, &["completed"], Duration::from_secs(20))?;
+
+    // Restart before the persisted deadline; the new monitor must still honour it.
+    harness.stop_runtime();
+    spawn_runtime_with_args(&mut harness, &fakes, &["--config", &config_path])?;
+    let shown = wait_worker_state(&harness, &dispatch, &["released"], Duration::from_secs(25))?;
+    assert_eq!(shown["state"], "released", "{shown}");
+    assert_eq!(shown["terminalState"], "released", "{shown}");
+    Ok(())
 }

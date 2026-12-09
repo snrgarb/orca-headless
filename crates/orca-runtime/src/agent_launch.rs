@@ -495,7 +495,7 @@ curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/${agent}" \
   --data-urlencode "payload=$payload" >/dev/null 2>&1 || :
 exit 0
 "#;
-    write_private_file_if_changed(&path, script)?;
+    write_private_file_if_changed(&path, script, 0o700)?;
     // Agents execute the script, they do not source it: a 0600 file fails with
     // "Permission denied" and no hook ever reaches the runtime.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
@@ -581,7 +581,7 @@ fn write_claude_settings(path: &Path, script: &Path) -> Result<()> {
     // The file must survive a restart: the path is on claude's command line.
     // `--settings` merges these hooks over the user's own settings, it does not
     // replace the user's config directory.
-    write_private_file_if_changed(path, &serde_json::to_string_pretty(&settings)?)?;
+    write_private_file_if_changed(path, &serde_json::to_string_pretty(&settings)?, 0o600)?;
     Ok(())
 }
 
@@ -732,14 +732,18 @@ fn write_private_file(path: &Path, contents: &str) -> Result<()> {
 /// Write a file only when its contents changed, through a unique temporary file
 /// and an atomic rename. Concurrent launches of the same agent share the hook
 /// script, and must never see a half-written one.
-fn write_private_file_if_changed(path: &Path, contents: &str) -> Result<()> {
+///
+/// The mode is set on the temporary file *before* the rename, so the live path
+/// never briefly carries a mode weaker than `mode` (for the hook script, a
+/// 0600 window would make an executing agent fail with "Permission denied").
+fn write_private_file_if_changed(path: &Path, contents: &str, mode: u32) -> Result<()> {
     if std::fs::read_to_string(path).is_ok_and(|current| current == contents) {
         return Ok(());
     }
     let temp = temp_path(path);
     std::fs::write(&temp, contents).with_context(|| format!("write {}", temp.display()))?;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("private {}", temp.display()))?;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("mode {mode:o} {}", temp.display()))?;
     std::fs::rename(&temp, path).with_context(|| format!("rename {}", path.display()))?;
     Ok(())
 }
@@ -747,7 +751,7 @@ fn write_private_file_if_changed(path: &Path, contents: &str) -> Result<()> {
 /// Write a file inside a directory of its own, creating the directory first.
 fn write_private_dir_file(dir: &Path, path: &Path, contents: &str) -> Result<()> {
     create_private_dir(dir)?;
-    write_private_file_if_changed(path, contents)
+    write_private_file_if_changed(path, contents, 0o600)
 }
 
 fn temp_path(path: &Path) -> PathBuf {
@@ -899,6 +903,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_hook_script_is_private_and_executable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        prepare(AgentKind::Claude, &context(dir.path(), "agent_mode")).expect("prepare");
+        let path = dir.path().join("agent-hooks/orca-agent-hook.sh");
+        let mode = std::fs::metadata(&path)
+            .expect("stat the hook script")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "the hook script must be owner-only executable");
     }
 
     #[test]

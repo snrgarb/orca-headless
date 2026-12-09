@@ -256,6 +256,13 @@ pub const MIGRATIONS: &[Migration] = &[
                   updated_at  INTEGER NOT NULL
               ) STRICT;",
     },
+    Migration {
+        version: 6,
+        name: "0006_orchestration_auto_release",
+        sql: "ALTER TABLE orchestration_dispatches ADD COLUMN auto_release_at INTEGER;
+
+              ALTER TABLE orchestration_requests ADD COLUMN params_hash TEXT;",
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -334,13 +341,13 @@ mod tests {
     fn open_applies_the_initial_migration_once() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let store = Store::open_in(dir.path())?;
-        assert_eq!(store.schema_version()?, 5);
+        assert_eq!(store.schema_version()?, 6);
         assert!(store.path().is_file());
 
         // A second open is a no-op, not a re-run.
         drop(store);
         let reopened = Store::open_in(dir.path())?;
-        assert_eq!(reopened.schema_version()?, 5);
+        assert_eq!(reopened.schema_version()?, 6);
 
         for table in [
             "runtime_meta",
@@ -387,7 +394,7 @@ mod tests {
             .collect();
         for handle in handles {
             let version = handle.join().expect("thread joined").expect("open store");
-            assert_eq!(version.expect("schema version"), 5);
+            assert_eq!(version.expect("schema version"), 6);
         }
     }
 }

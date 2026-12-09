@@ -675,34 +675,39 @@ fn check_report(
         )));
     }
 
-    // Bind the sender the way stock `L6n` does: a pane key when the assignee
-    // has one, otherwise the handle.
+    // Bind the sender the way stock `L6n` does: when the assignee has a pane
+    // key, the report must carry a non-empty sender pane key that matches it.
+    // There is deliberately no fallback to `from`: the handle is public in
+    // `worker-list`, so a lookup based on it would let anyone forge a report.
     let assignee_pane = match dispatch.assignee_handle.as_deref() {
         Some(handle) => orca_store::terminals::find(connection, handle)
             .map_err(store_error)?
             .map(|terminal| terminal.pane_key),
         None => None,
     };
-    let sender_pane = match report.sender_pane.filter(|pane| !pane.is_empty()) {
-        Some(pane) => Some(pane.to_owned()),
-        None => orca_store::terminals::find(connection, report.from)
-            .map_err(store_error)?
-            .map(|terminal| terminal.pane_key),
-    };
+    let sender_pane = report.sender_pane.filter(|pane| !pane.is_empty());
     let bound = match assignee_pane.as_deref() {
-        Some(pane) => sender_pane
-            .as_deref()
-            .is_some_and(|sender| pane_keys_match(pane, sender)),
+        Some(pane) => sender_pane.is_some_and(|sender| pane_keys_match(pane, sender)),
         None => dispatch.assignee_handle.as_deref() == Some(report.from),
     };
     if !bound {
+        // Never echo the assignee's pane key: it is the secret half of the
+        // binding, and the reason travels back to the caller.
         let reason = format!(
-            "dispatch {} expected handle {}, pane {}; received handle {}, pane {}",
+            "dispatch {} expected handle {}{}; received handle {}, pane {}",
             dispatch.id,
             dispatch.assignee_handle.as_deref().unwrap_or("<unknown>"),
-            assignee_pane.as_deref().unwrap_or("<legacy>"),
+            if assignee_pane.is_some() {
+                " with a matching sender pane key"
+            } else {
+                ""
+            },
             report.from,
-            sender_pane.as_deref().unwrap_or("<missing>"),
+            if sender_pane.is_some() {
+                "<mismatched>"
+            } else {
+                "<missing>"
+            },
         );
         return Ok(ReportCheck::Rejected(rejected(
             "sender_not_assignee",
@@ -711,8 +716,13 @@ fn check_report(
     }
 
     // A report that arrives after the same settlement is a no-op, not an
-    // error: the CLI verifies a duplicate as a valid lifecycle.
-    if dispatch.status == expected && task.status == expected {
+    // error: the CLI verifies a duplicate as a valid lifecycle. A released
+    // Dispatch whose Task already holds this outcome is the same settlement.
+    let already_settled = (dispatch.status == expected && task.status == expected)
+        || (dispatch.status == "released"
+            && task.status == expected
+            && dispatch.outcome.as_deref() == Some(outcome));
+    if already_settled {
         return Ok(ReportCheck::Duplicate(json!({
             "lifecycle": {
                 "action": "settled",
@@ -850,7 +860,21 @@ async fn settle_worker_done(
         match check_report(connection, &report, payload)? {
             ReportCheck::Rejected(value) | ReportCheck::Duplicate(value) => return Ok(value),
             ReportCheck::Proceed { dispatch, payload } => {
-                write_report(connection, &report, &payload, &dispatch)?
+                let settled = write_report(connection, &report, &payload, &dispatch)?;
+                // Stock arms auto-release at settlement, not at start; a kept
+                // open worker never gets a deadline.
+                if !dispatch.keep_open {
+                    let delay_ms = context.orchestration.auto_release().as_millis() as i64;
+                    let now = crate::time::now_millis();
+                    orchestration::set_dispatch_auto_release_at(
+                        connection,
+                        &dispatch.id,
+                        Some(now.saturating_add(delay_ms)),
+                        now,
+                    )
+                    .map_err(store_error)?;
+                }
+                settled
             }
         }
     };

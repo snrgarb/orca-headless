@@ -245,6 +245,7 @@ async fn launch_worker(
             keep_open: false,
             outcome: None,
             error: None,
+            auto_release_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -610,7 +611,10 @@ pub async fn show(context: HandlerContext, params: Map<String, Value>) -> Result
             "terminalState": terminal_state(&context, &dispatch)?,
         },
         "observation": { "agentWait": Value::Null },
-        "autoReleaseAt": Value::Null,
+        "autoReleaseAt": dispatch
+            .auto_release_at
+            .map(|at| json!(crate::time::iso8601_from_millis(at)))
+            .unwrap_or(Value::Null),
     }))
 }
 
@@ -844,6 +848,14 @@ pub async fn retain(
             store.connection(),
             &dispatch.id,
             true,
+            time::now_millis(),
+        )
+        .map_err(store_error)?;
+        // Retaining is stock's `user_requested`: cancel any pending auto-release.
+        orchestration::set_dispatch_auto_release_at(
+            store.connection(),
+            &dispatch.id,
+            None,
             time::now_millis(),
         )
         .map_err(store_error)?;

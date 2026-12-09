@@ -81,6 +81,8 @@ pub struct DispatchRow {
     pub keep_open: bool,
     pub outcome: Option<String>,
     pub error: Option<String>,
+    /// When the monitor may close this settled worker's terminal (milliseconds).
+    pub auto_release_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -108,6 +110,8 @@ pub struct RequestRow {
     pub result: Option<String>,
     pub error: Option<String>,
     pub dispatch_id: Option<String>,
+    /// Hash of the canonical params, so a replay with different input is caught.
+    pub params_hash: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -357,8 +361,8 @@ pub fn insert_dispatch(connection: &Connection, dispatch: &DispatchRow) -> rusql
         "INSERT INTO orchestration_dispatches
              (id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
               agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-              created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+              auto_release_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             dispatch.id,
             dispatch.run_id,
@@ -373,6 +377,7 @@ pub fn insert_dispatch(connection: &Connection, dispatch: &DispatchRow) -> rusql
             dispatch.keep_open,
             dispatch.outcome,
             dispatch.error,
+            dispatch.auto_release_at,
             dispatch.created_at,
             dispatch.updated_at,
         ],
@@ -385,7 +390,7 @@ pub fn find_dispatch(connection: &Connection, id: &str) -> rusqlite::Result<Opti
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    created_at, updated_at
+                    auto_release_at, created_at, updated_at
              FROM orchestration_dispatches WHERE id = ?1",
             [id],
             read_dispatch,
@@ -401,7 +406,7 @@ pub fn dispatch_for_task(
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    created_at, updated_at
+                    auto_release_at, created_at, updated_at
              FROM orchestration_dispatches WHERE task_id = ?1
              ORDER BY created_at DESC LIMIT 1",
             [task_id],
@@ -422,7 +427,7 @@ pub fn current_active_dispatch(
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    created_at, updated_at
+                    auto_release_at, created_at, updated_at
              FROM orchestration_dispatches
              WHERE task_id = ?1 AND status IN ('starting', 'running', 'dispatched')
              ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -442,7 +447,7 @@ pub fn other_active_dispatch(
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    created_at, updated_at
+                    auto_release_at, created_at, updated_at
              FROM orchestration_dispatches
              WHERE task_id = ?1 AND id != ?2
                AND status IN ('starting', 'running', 'dispatched')
@@ -461,7 +466,7 @@ pub fn dispatch_for_terminal(
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    created_at, updated_at
+                    auto_release_at, created_at, updated_at
              FROM orchestration_dispatches WHERE terminal_handle = ?1 OR assignee_handle = ?1
              ORDER BY created_at DESC LIMIT 1",
             [handle],
@@ -477,7 +482,7 @@ pub fn list_dispatches(
     let mut statement = connection.prepare(
         "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                 agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                created_at, updated_at
+                auto_release_at, created_at, updated_at
          FROM orchestration_dispatches WHERE (?1 IS NULL OR run_id = ?1)
          ORDER BY created_at ASC, id ASC",
     )?;
@@ -489,7 +494,7 @@ pub fn active_dispatches(connection: &Connection) -> rusqlite::Result<Vec<Dispat
     let mut statement = connection.prepare(
         "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                 agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                created_at, updated_at
+                auto_release_at, created_at, updated_at
          FROM orchestration_dispatches
          WHERE status IN ('starting', 'running', 'dispatched')
          ORDER BY created_at ASC, id ASC",
@@ -509,6 +514,7 @@ pub fn set_dispatch_status(
     connection.execute(
         "UPDATE orchestration_dispatches
          SET status = ?2, outcome = COALESCE(?3, outcome), error = COALESCE(?4, error),
+             auto_release_at = CASE WHEN ?2 = 'released' THEN NULL ELSE auto_release_at END,
              updated_at = ?5
          WHERE id = ?1",
         params![id, status, outcome, error, now],
@@ -546,6 +552,39 @@ pub fn set_dispatch_keep_open(
     Ok(())
 }
 
+/// Arm or cancel the monitor's auto-release deadline for a settled worker.
+///
+/// Stock arms `auto_release_at = settle + 2 min` unless the worker is retained
+/// or kept open; `worker-retain` clears it again. A missing row is not an error.
+pub fn set_dispatch_auto_release_at(
+    connection: &Connection,
+    id: &str,
+    at: Option<i64>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE orchestration_dispatches
+         SET auto_release_at = ?2, updated_at = ?3
+         WHERE id = ?1",
+        params![id, at, now],
+    )?;
+    Ok(())
+}
+
+/// Settled, unkept Dispatches whose auto-release deadline has passed.
+pub fn due_auto_releases(connection: &Connection, now: i64) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT id FROM orchestration_dispatches
+         WHERE auto_release_at IS NOT NULL AND auto_release_at <= ?1
+           AND keep_open = 0
+           AND status IN ('completed', 'failed')
+           AND terminal_handle IS NOT NULL
+         ORDER BY auto_release_at ASC, id ASC",
+    )?;
+    let rows = statement.query_map([now], |row| row.get(0))?;
+    rows.collect()
+}
+
 pub fn delete_dispatches(connection: &Connection) -> rusqlite::Result<usize> {
     connection.execute("DELETE FROM orchestration_dispatches", [])
 }
@@ -565,8 +604,9 @@ fn read_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRow> {
         keep_open: row.get(10)?,
         outcome: row.get(11)?,
         error: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        auto_release_at: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
@@ -899,7 +939,7 @@ pub fn find_request(
 ) -> rusqlite::Result<Option<RequestRow>> {
     connection
         .query_row(
-            "SELECT request_id, method, state, result, error, dispatch_id
+            "SELECT request_id, method, state, result, error, dispatch_id, params_hash
              FROM orchestration_requests WHERE request_id = ?1",
             [request_id],
             |row| {
@@ -910,6 +950,7 @@ pub fn find_request(
                     result: row.get(3)?,
                     error: row.get(4)?,
                     dispatch_id: row.get(5)?,
+                    params_hash: row.get(6)?,
                 })
             },
         )
@@ -920,14 +961,15 @@ pub fn begin_request(
     connection: &Connection,
     request_id: &str,
     method: &str,
+    params_hash: &str,
     now: i64,
 ) -> rusqlite::Result<bool> {
     prune_requests(connection, now.saturating_sub(REQUEST_TTL_MS))?;
     let changed = connection.execute(
         "INSERT OR IGNORE INTO orchestration_requests
-             (request_id, method, state, created_at, updated_at)
-         VALUES (?1, ?2, 'pending', ?3, ?3)",
-        params![request_id, method, now],
+             (request_id, method, state, params_hash, created_at, updated_at)
+         VALUES (?1, ?2, 'pending', ?3, ?4, ?4)",
+        params![request_id, method, params_hash, now],
     )?;
     Ok(changed > 0)
 }
@@ -1004,7 +1046,7 @@ mod tests {
     fn a_settled_receipt_keeps_its_result_when_finished_again() {
         let (_dir, store) = store();
         let connection = store.connection();
-        assert!(begin_request(connection, "req-1", "orchestration.runCreate", 1).unwrap());
+        assert!(begin_request(connection, "req-1", "orchestration.runCreate", "h", 1).unwrap());
         finish_request(
             connection,
             "req-1",
@@ -1026,9 +1068,9 @@ mod tests {
     fn pruning_drops_old_settled_receipts_but_never_a_pending_one() {
         let (_dir, store) = store();
         let connection = store.connection();
-        assert!(begin_request(connection, "done", "orchestration.taskCreate", 1).unwrap());
+        assert!(begin_request(connection, "done", "orchestration.taskCreate", "h", 1).unwrap());
         finish_request(connection, "done", Some("{}"), None, None, 1).unwrap();
-        assert!(begin_request(connection, "pending", "orchestration.taskCreate", 1).unwrap());
+        assert!(begin_request(connection, "pending", "orchestration.taskCreate", "h", 1).unwrap());
 
         let removed = prune_requests(connection, 1 + REQUEST_TTL_MS + 1).unwrap();
         assert_eq!(removed, 1, "only the settled receipt is old enough");
@@ -1040,7 +1082,7 @@ mod tests {
     fn a_request_id_is_claimed_once() {
         let (_dir, store) = store();
         let connection = store.connection();
-        assert!(begin_request(connection, "req-1", "orchestration.send", 1).unwrap());
-        assert!(!begin_request(connection, "req-1", "orchestration.send", 2).unwrap());
+        assert!(begin_request(connection, "req-1", "orchestration.send", "h", 1).unwrap());
+        assert!(!begin_request(connection, "req-1", "orchestration.send", "h", 2).unwrap());
     }
 }
