@@ -16,6 +16,7 @@ pub mod runtime;
 pub mod server;
 pub mod shutdown;
 pub mod time;
+pub mod websocket;
 
 pub use config::Config;
 pub use runtime::serve;

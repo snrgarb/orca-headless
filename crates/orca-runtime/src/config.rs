@@ -1,6 +1,7 @@
 //! Runtime configuration: flags, the optional TOML file and the data folder.
 
 use std::ffi::OsStr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,14 +17,21 @@ pub const DEFAULT_SOCKET_NAME: &str = "s.sock";
 pub const DEFAULT_KEEPALIVE_SECONDS: u64 = 15;
 /// The request cap from SNR-66: frames over 1 MiB are refused.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Default WebSocket port (D2). Never used unless `[websocket]` is present.
+pub const DEFAULT_WEBSOCKET_PORT: u16 = 6770;
+/// Default WebSocket bind: loopback, so the listener is off-machine only when
+/// the owner sets a wider `bind`.
+pub const DEFAULT_WEBSOCKET_BIND: &str = "127.0.0.1";
 
 /// The optional TOML config file. Every section has defaults, so an empty file
-/// (or no file) is valid.
+/// (or no file) is valid. `websocket` is the exception: the transport is off
+/// unless the section is present.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
     pub server: ServerSection,
     pub logging: LoggingSection,
+    pub websocket: Option<WebSocketSection>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -41,6 +49,41 @@ impl Default for ServerSection {
             keepalive_seconds: DEFAULT_KEEPALIVE_SECONDS,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
         }
+    }
+}
+
+/// `[websocket]`: presence enables the WebSocket + E2EE v2 transport.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WebSocketSection {
+    /// Address to bind. Defaults to loopback; use `0.0.0.0` for remote access.
+    pub bind: String,
+    /// TCP port. `0` asks the OS for an ephemeral port (tests only).
+    pub port: u16,
+    /// D6: refuse public source addresses unless explicitly allowed.
+    pub refuse_public: bool,
+}
+
+impl Default for WebSocketSection {
+    fn default() -> Self {
+        Self {
+            bind: DEFAULT_WEBSOCKET_BIND.to_owned(),
+            port: DEFAULT_WEBSOCKET_PORT,
+            refuse_public: true,
+        }
+    }
+}
+
+impl WebSocketSection {
+    /// Resolve `bind`/`port` into a socket address.
+    pub fn listen_addr(&self) -> Result<SocketAddr> {
+        let ip: IpAddr = self.bind.parse().with_context(|| {
+            format!(
+                "websocket.bind must be an IP address such as {DEFAULT_WEBSOCKET_BIND}, got {:?}",
+                self.bind
+            )
+        })?;
+        Ok(SocketAddr::new(ip, self.port))
     }
 }
 
@@ -67,6 +110,9 @@ impl FileConfig {
             bail!("server.max_request_bytes must be at least 1");
         }
         validate_socket_name(&self.server.socket_name)?;
+        if let Some(websocket) = &self.websocket {
+            websocket.listen_addr()?;
+        }
         // Validate the logging level now so a typo fails at startup rather than
         // silently disabling logs.
         crate::logging::level_filter(&self.logging.level)?;
@@ -90,6 +136,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub server: ServerSection,
     pub logging: LoggingSection,
+    pub websocket: Option<WebSocketSection>,
 }
 
 impl Config {
@@ -109,7 +156,17 @@ impl Config {
             data_dir,
             server: file.server,
             logging: file.logging,
+            websocket: file.websocket,
         })
+    }
+
+    /// Apply the `--refuse-public` / `--allow-public` flags. Without a
+    /// `[websocket]` section there is nothing to listen on, so the flags are
+    /// inert rather than creating a transport nobody configured.
+    pub fn set_refuse_public(&mut self, refuse_public: bool) {
+        if let Some(websocket) = &mut self.websocket {
+            websocket.refuse_public = refuse_public;
+        }
     }
 
     pub fn server_config(&self) -> ServerConfig {
@@ -245,6 +302,45 @@ mod tests {
         assert_eq!(config.server.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES);
         assert_eq!(config.server.socket_name, DEFAULT_SOCKET_NAME);
         assert_eq!(config.logging.level, "info");
+        assert!(
+            config.websocket.is_none(),
+            "the transport is off by default"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn websocket_section_defaults_and_overrides() -> Result<()> {
+        let config: FileConfig = toml::from_str("[websocket]\n")?;
+        let websocket = config.websocket.expect("the section enables it");
+        assert_eq!(websocket.bind, DEFAULT_WEBSOCKET_BIND);
+        assert_eq!(websocket.port, DEFAULT_WEBSOCKET_PORT);
+        assert_eq!(
+            websocket.listen_addr()?,
+            SocketAddr::from(([127, 0, 0, 1], 6770))
+        );
+        assert!(websocket.refuse_public, "D6 default");
+
+        let config: FileConfig = toml::from_str(
+            r#"
+            [websocket]
+            bind = "127.0.0.1"
+            port = 0
+            refuse_public = false
+            "#,
+        )?;
+        let websocket = config.websocket.expect("the section enables it");
+        assert_eq!(websocket.port, 0);
+        assert!(!websocket.refuse_public);
+        assert_eq!(websocket.listen_addr()?.port(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hostname_bind_is_rejected() {
+        let config: FileConfig = toml::from_str("[websocket]\nbind = \"localhost\"\n").unwrap();
+        let websocket = config.websocket.unwrap();
+        let error = websocket.listen_addr().unwrap_err();
+        assert!(error.to_string().contains("IP address"), "{error}");
     }
 }

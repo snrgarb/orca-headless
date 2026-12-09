@@ -9,16 +9,25 @@ description = "Tokio unix-socket runtime for the stock Orca CLI"
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
+hkdf.workspace = true
 orca-proto = { path = "../orca-proto" }
 orca-store = { path = "../orca-store" }
+salsa20.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
+tokio-tungstenite.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+x25519-dalek.workspace = true
+xsalsa20poly1305.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

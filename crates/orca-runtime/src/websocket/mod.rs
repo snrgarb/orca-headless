@@ -1,0 +1,545 @@
+//! The optional WebSocket transport with E2EE v2.
+//!
+//! Off unless `[websocket]` is configured. Each connection goes through the
+//! stock CLI's handshake (hello → ready → sealed auth) before any RPC frame is
+//! accepted, and authenticated requests use the same [`Registry`] as the unix
+//! socket. Source-address policy (D6) is enforced before the hello is read.
+
+pub mod device_auth;
+pub mod e2ee;
+pub mod source;
+
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use orca_proto::{codes, envelope::keepalive_frame, Response, RpcError};
+use serde_json::Value;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{interval_at, Instant, MissedTickBehavior};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
+
+use crate::frame::{self, ParsedFrame};
+use crate::registry::Registry;
+use crate::server::{RuntimeInfo, ServerConfig};
+
+use self::device_auth::DeviceAuth;
+use self::e2ee::{
+    decode_canonical_base64, Credential, E2eeKeypair, SessionKeys, DIRECTION_DESKTOP_TO_MOBILE,
+    DIRECTION_MOBILE_TO_DESKTOP, KIND_BINARY, KIND_TEXT,
+};
+use self::source::SourcePolicy;
+
+/// Close code for an unauthenticated or refused connection.
+pub const CLOSE_UNAUTHORIZED: u16 = 4001;
+/// Close code after too many undecryptable/replayed frames.
+pub const CLOSE_DECRYPT_FAILURES: u16 = 4003;
+/// How many decrypt/replay failures are tolerated before closing.
+pub const MAX_DECRYPT_FAILURES: u32 = 5;
+
+/// The runtime's WebSocket settings.
+#[derive(Debug, Clone)]
+pub struct WebSocketSettings {
+    pub listen: SocketAddr,
+    pub policy: SourcePolicy,
+    pub handshake_timeout: Duration,
+    pub max_message_bytes: usize,
+}
+
+impl WebSocketSettings {
+    /// A direct address with the default policy and limits.
+    pub fn new(listen: SocketAddr) -> Self {
+        Self {
+            listen,
+            policy: SourcePolicy::default(),
+            handshake_timeout: Duration::from_secs(12),
+            max_message_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+struct Shared {
+    info: RuntimeInfo,
+    registry: Registry,
+    server: ServerConfig,
+    keypair: E2eeKeypair,
+    auth: Arc<dyn DeviceAuth>,
+    policy: SourcePolicy,
+    handshake_timeout: Duration,
+    max_message_bytes: usize,
+}
+
+/// A WebSocket transport sharing the runtime's handler registry.
+pub struct WebSocketServer {
+    shared: Arc<Shared>,
+}
+
+impl WebSocketServer {
+    pub fn new(
+        info: RuntimeInfo,
+        registry: Registry,
+        server: ServerConfig,
+        keypair: E2eeKeypair,
+        auth: Arc<dyn DeviceAuth>,
+        settings: WebSocketSettings,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                info,
+                registry,
+                server,
+                keypair,
+                auth,
+                policy: settings.policy,
+                handshake_timeout: settings.handshake_timeout,
+                max_message_bytes: settings.max_message_bytes,
+            }),
+        }
+    }
+
+    /// Bind the listener, returning it and the port actually bound (so port 0
+    /// works in tests and the discovery file can publish the real endpoint).
+    pub async fn bind(addr: SocketAddr) -> io::Result<(TcpListener, SocketAddr)> {
+        let listener = TcpListener::bind(addr).await?;
+        let local = listener.local_addr()?;
+        Ok((listener, local))
+    }
+
+    /// Accept connections until `shutdown` resolves.
+    pub async fn serve<S>(&self, listener: TcpListener, shutdown: S) -> io::Result<()>
+    where
+        S: Future<Output = ()>,
+    {
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(()),
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        let shared = Arc::clone(&self.shared);
+                        tokio::spawn(async move {
+                            handle_connection(stream, peer.ip(), shared).await;
+                        });
+                    }
+                    Err(error) if is_transient(&error) => continue,
+                    Err(error) => return Err(error),
+                },
+            }
+        }
+    }
+}
+
+fn is_transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    )
+}
+
+async fn handle_connection(stream: TcpStream, peer_ip: IpAddr, shared: Arc<Shared>) {
+    let config = WebSocketConfig {
+        max_message_size: Some(shared.max_message_bytes),
+        max_frame_size: Some(shared.max_message_bytes),
+        ..WebSocketConfig::default()
+    };
+    let upgraded = tokio::time::timeout(
+        shared.handshake_timeout,
+        accept_async_with_config(stream, Some(config)),
+    )
+    .await;
+    let Ok(Ok(mut socket)) = upgraded else {
+        return;
+    };
+
+    // D6: a refused source never reaches the handshake, let alone a method.
+    if shared.policy.refuses(peer_ip) {
+        tracing::warn!(%peer_ip, "refused a public WebSocket source");
+        send_close(&mut socket, CLOSE_UNAUTHORIZED, "source address refused").await;
+        return;
+    }
+
+    let _ = run_session(&mut socket, &shared).await;
+    let _ = socket.close(None).await;
+}
+
+/// The handshake and the request loop. Returns after sending a close frame.
+async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -> io::Result<()> {
+    let Some(hello_value) = receive_json(socket, shared.handshake_timeout).await? else {
+        send_close(socket, CLOSE_UNAUTHORIZED, "handshake timed out").await;
+        return Ok(());
+    };
+    let hello = match e2ee::validate_hello(&hello_value) {
+        Ok(hello) => hello,
+        Err(reason) => {
+            tracing::info!(reason, "refused the E2EE hello");
+            send_close(socket, CLOSE_UNAUTHORIZED, &reason).await;
+            return Ok(());
+        }
+    };
+
+    let desktop_nonce = random_nonce()?;
+    let transcript = e2ee::transcript(
+        &hello,
+        &shared.keypair.public_key(),
+        &hello.client_nonce,
+        &desktop_nonce,
+        &hello.context,
+    );
+    let shared_secret = shared.keypair.shared_key(&hello.client_public_key);
+    let keys = e2ee::derive_session_keys(
+        &shared_secret,
+        &hello.client_nonce,
+        &desktop_nonce,
+        &transcript,
+    );
+    let ready = e2ee::Ready {
+        desktop_public_key: shared.keypair.public_key(),
+        client_nonce: hello.client_nonce,
+        desktop_nonce,
+        context: hello.context.clone(),
+    };
+    send_message(socket, Message::Text(ready.to_json().to_string())).await?;
+
+    let mut inbound = 0u64;
+    let mut outbound = 0u64;
+    if !authenticate(socket, shared, &keys, &mut inbound, &mut outbound).await? {
+        send_close(socket, CLOSE_UNAUTHORIZED, "unauthorized").await;
+        return Ok(());
+    }
+
+    request_loop(socket, shared, &keys, inbound, outbound).await
+}
+
+/// Read the sealed `e2ee_auth`, verify it, and send the sealed reply.
+///
+/// Returns `Ok(false)` when the credentials are wrong; the caller closes with
+/// 4001. A frame that cannot be decrypted is treated the same way: the
+/// handshake is not yet a session, so there is nothing to rate-limit.
+async fn authenticate(
+    socket: &mut WebSocketStream<TcpStream>,
+    shared: &Shared,
+    keys: &SessionKeys,
+    inbound: &mut u64,
+    outbound: &mut u64,
+) -> io::Result<bool> {
+    let Some(message) = receive_message(socket, shared.handshake_timeout).await? else {
+        return Ok(false);
+    };
+    let sealed = match message {
+        Message::Text(text) => decode_canonical_base64(&text),
+        Message::Binary(bytes) => Some(bytes),
+        Message::Ping(payload) => {
+            send_message(socket, Message::Pong(payload)).await?;
+            return Ok(false);
+        }
+        _ => None,
+    };
+    let Some(sealed) = sealed else {
+        reject_auth(socket, keys, outbound, "auth frame is not canonical base64").await?;
+        return Ok(false);
+    };
+    let Some(payload) = e2ee::open_frame(
+        &keys.mobile_to_desktop,
+        &keys.session_id,
+        DIRECTION_MOBILE_TO_DESKTOP,
+        KIND_TEXT,
+        *inbound,
+        &sealed,
+    ) else {
+        reject_auth(socket, keys, outbound, "auth frame did not decrypt").await?;
+        return Ok(false);
+    };
+    *inbound += 1;
+
+    let Ok(value) = serde_json::from_slice::<Value>(&payload) else {
+        reject_auth(socket, keys, outbound, "auth frame is not JSON").await?;
+        return Ok(false);
+    };
+    let Ok(auth) = e2ee::parse_auth(&value) else {
+        reject_auth(socket, keys, outbound, "malformed e2ee_auth").await?;
+        return Ok(false);
+    };
+    if !constant_time_equal(&auth.transcript_hash, &keys.transcript_hash) {
+        reject_auth(socket, keys, outbound, "transcript mismatch").await?;
+        return Ok(false);
+    }
+
+    let ok = match &auth.credential {
+        Credential::Token(token) => shared.auth.verify_token(token),
+        Credential::Proof {
+            device_id,
+            signature,
+        } => {
+            let message = e2ee::device_proof_message("auth", &keys.transcript_hash);
+            shared.auth.verify_proof(device_id, &message, signature)
+        }
+    };
+    if !ok {
+        reject_auth(socket, keys, outbound, "unknown device credential").await?;
+        return Ok(false);
+    }
+
+    let reply = e2ee::authenticated_reply(&keys.transcript_hash).to_string();
+    send_sealed_text(socket, keys, outbound, &reply).await?;
+    Ok(true)
+}
+
+async fn reject_auth(
+    socket: &mut WebSocketStream<TcpStream>,
+    keys: &SessionKeys,
+    outbound: &mut u64,
+    reason: &str,
+) -> io::Result<()> {
+    tracing::info!(reason, "rejected E2EE authentication");
+    let reply = e2ee::auth_rejection(codes::UNAUTHORIZED, reason).to_string();
+    send_sealed_text(socket, keys, outbound, &reply).await
+}
+
+/// Serve sealed RPC frames until the peer closes or fails too often.
+async fn request_loop(
+    socket: &mut WebSocketStream<TcpStream>,
+    shared: &Shared,
+    keys: &SessionKeys,
+    mut inbound: u64,
+    mut outbound: u64,
+) -> io::Result<()> {
+    let mut failures = 0u32;
+    loop {
+        let Some(message) = receive_message(socket, Duration::MAX).await? else {
+            return Ok(());
+        };
+        let payload = match message {
+            Message::Text(text) => {
+                let Some(bytes) = decode_canonical_base64(&text) else {
+                    failures += 1;
+                    if failures >= MAX_DECRYPT_FAILURES {
+                        return close_after_failures(socket).await;
+                    }
+                    continue;
+                };
+                match e2ee::open_frame(
+                    &keys.mobile_to_desktop,
+                    &keys.session_id,
+                    DIRECTION_MOBILE_TO_DESKTOP,
+                    KIND_TEXT,
+                    inbound,
+                    &bytes,
+                ) {
+                    Some(payload) => payload,
+                    None => {
+                        failures += 1;
+                        if failures >= MAX_DECRYPT_FAILURES {
+                            return close_after_failures(socket).await;
+                        }
+                        continue;
+                    }
+                }
+            }
+            Message::Binary(bytes) => match e2ee::open_frame(
+                &keys.mobile_to_desktop,
+                &keys.session_id,
+                DIRECTION_MOBILE_TO_DESKTOP,
+                KIND_BINARY,
+                inbound,
+                &bytes,
+            ) {
+                Some(payload) => payload,
+                None => {
+                    failures += 1;
+                    if failures >= MAX_DECRYPT_FAILURES {
+                        return close_after_failures(socket).await;
+                    }
+                    continue;
+                }
+            },
+            Message::Ping(payload) => {
+                send_message(socket, Message::Pong(payload)).await?;
+                continue;
+            }
+            Message::Pong(_) => continue,
+            Message::Close(frame) => {
+                send_message(socket, Message::Close(frame)).await?;
+                return Ok(());
+            }
+            Message::Frame(_) => continue,
+        };
+
+        // The counter is only consumed by a frame that authenticated.
+        inbound += 1;
+        // Mirror the unix transport's limit: reply once and stop reading.
+        if payload.len() > shared.server.max_request_bytes {
+            let reply = Response::failure(
+                frame::UNKNOWN_ID,
+                RpcError::new(codes::REQUEST_TOO_LARGE, frame::REQUEST_TOO_LARGE),
+                &shared.info.runtime_id,
+            );
+            send_sealed_text(socket, keys, &mut outbound, &reply.to_line()).await?;
+            return Ok(());
+        }
+        dispatch(socket, shared, keys, &mut outbound, &payload).await?;
+    }
+}
+
+async fn close_after_failures(socket: &mut WebSocketStream<TcpStream>) -> io::Result<()> {
+    tracing::warn!("closing a WebSocket session after too many bad frames");
+    send_close(
+        socket,
+        CLOSE_DECRYPT_FAILURES,
+        "too many undecryptable frames",
+    )
+    .await;
+    Ok(())
+}
+
+/// Run one decrypted request through the shared registry, sealing the reply.
+async fn dispatch(
+    socket: &mut WebSocketStream<TcpStream>,
+    shared: &Shared,
+    keys: &SessionKeys,
+    outbound: &mut u64,
+    payload: &[u8],
+) -> io::Result<()> {
+    match frame::parse_frame(payload) {
+        ParsedFrame::Reject { id, error } => {
+            let reply = Response::failure(id, error, &shared.info.runtime_id);
+            send_sealed_text(socket, keys, outbound, &reply.to_line()).await
+        }
+        ParsedFrame::Request(request) => {
+            // `authToken` in the envelope is ignored here: the device is
+            // authenticated by the E2EE session, not by the local token.
+            let Some(handler) = shared.registry.call(&request.method, request.params) else {
+                let error = RpcError::new(
+                    codes::METHOD_NOT_FOUND,
+                    format!("Method {} is not supported by orca-rs", request.method),
+                );
+                let reply = Response::failure(request.id, error, &shared.info.runtime_id);
+                return send_sealed_text(socket, keys, outbound, &reply.to_line()).await;
+            };
+
+            let mut task = tokio::spawn(handler);
+            let interval = shared.server.keepalive_interval;
+            let mut ticker = interval_at(Instant::now() + interval, interval);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    joined = &mut task => {
+                        let result = match joined {
+                            Ok(result) => result,
+                            Err(_) => Err(RpcError::new(codes::INTERNAL_ERROR, frame::INTERNAL_FAILURE)),
+                        };
+                        let reply = match result {
+                            Ok(result) => Response::success(request.id, result, &shared.info.runtime_id),
+                            Err(error) => Response::failure(request.id, error, &shared.info.runtime_id),
+                        };
+                        return send_sealed_text(socket, keys, outbound, &reply.to_line()).await;
+                    }
+                    _ = ticker.tick() => {
+                        let keepalive = keepalive_frame().to_string();
+                        send_sealed_text(socket, keys, outbound, &keepalive).await?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn send_sealed_text(
+    socket: &mut WebSocketStream<TcpStream>,
+    keys: &SessionKeys,
+    outbound: &mut u64,
+    text: &str,
+) -> io::Result<()> {
+    let frame = e2ee::seal_frame(
+        &keys.desktop_to_mobile,
+        &keys.session_id,
+        DIRECTION_DESKTOP_TO_MOBILE,
+        KIND_TEXT,
+        *outbound,
+        text.as_bytes(),
+    );
+    let Some(frame) = frame else {
+        return Err(io::Error::other("could not seal an E2EE frame"));
+    };
+    *outbound += 1;
+    send_message(socket, Message::Text(STANDARD.encode(frame))).await
+}
+
+async fn send_message(socket: &mut WebSocketStream<TcpStream>, message: Message) -> io::Result<()> {
+    socket.send(message).await.map_err(io::Error::other)
+}
+
+async fn send_close(socket: &mut WebSocketStream<TcpStream>, code: u16, reason: &str) {
+    // A close frame's reason is capped at 123 bytes by the RFC; truncate on a
+    // character boundary so a long validation message cannot break the close.
+    let mut limit = reason.len().min(120);
+    while limit > 0 && !reason.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let frame = Message::Close(Some(CloseFrame {
+        code: CloseCode::Library(code),
+        reason: reason[..limit].to_owned().into(),
+    }));
+    let _ = socket.send(frame).await;
+    let _ = socket.flush().await;
+}
+
+async fn receive_message(
+    socket: &mut WebSocketStream<TcpStream>,
+    timeout: Duration,
+) -> io::Result<Option<Message>> {
+    if timeout == Duration::MAX {
+        return socket.next().await.transpose().map_err(io::Error::other);
+    }
+    match tokio::time::timeout(timeout, socket.next()).await {
+        Ok(Some(Ok(message))) => Ok(Some(message)),
+        Ok(Some(Err(error))) => Err(io::Error::other(error)),
+        Ok(None) => Ok(None),
+        Err(_) => Ok(None),
+    }
+}
+
+/// One plain JSON control frame (the hello). Anything else is a handshake
+/// failure, not a request.
+async fn receive_json(
+    socket: &mut WebSocketStream<TcpStream>,
+    timeout: Duration,
+) -> io::Result<Option<Value>> {
+    let Some(message) = receive_message(socket, timeout).await? else {
+        return Ok(None);
+    };
+    match message {
+        Message::Text(text) => Ok(serde_json::from_str(&text).ok()),
+        Message::Binary(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Message::Ping(payload) => {
+            send_message(socket, Message::Pong(payload)).await?;
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn random_nonce() -> io::Result<[u8; e2ee::KEY_LEN]> {
+    let mut nonce = [0u8; e2ee::KEY_LEN];
+    getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(nonce)
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    left.ct_eq(right).into()
+}
+
+#[cfg(test)]
+mod tests;
