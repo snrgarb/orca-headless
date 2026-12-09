@@ -125,6 +125,7 @@ pub async fn serve(config: Config) -> Result<()> {
         pid = std::process::id(),
         socket = %socket_path.display(),
         websocket = websocket.is_some(),
+        wire_trace = config.logging.wire_trace,
         "orca-rs runtime listening"
     );
 
@@ -158,6 +159,7 @@ async fn start_websocket(
         max_connections: section.max_connections,
         idle_timeout: std::time::Duration::from_secs(section.idle_timeout_seconds),
         reauth_interval: std::time::Duration::from_secs(section.reauth_interval_seconds),
+        wire_trace: config.logging.wire_trace,
         ..WebSocketSettings::new(listen)
     };
     // Persist before binding: the effective policy is auditable even if the

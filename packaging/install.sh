@@ -181,6 +181,12 @@ refuse_public = true
 
 [logging]
 level = "info"
+# Opt-in metadata trace of the WebSocket wire, for "Add server" captures:
+# method names, request ids, params *key names*, sizes and close codes only.
+# Never tokens, tickets, keys, nonces, params values or terminal content.
+# Off by default; the env override ORCA_RS_WIRE_TRACE=1 turns it on without
+# editing this file. See packaging/README.md.
+wire_trace = false
 EOF
 }
 

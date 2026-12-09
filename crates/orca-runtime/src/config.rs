@@ -184,12 +184,16 @@ fn is_hostname(value: &str) -> bool {
 #[serde(default)]
 pub struct LoggingSection {
     pub level: String,
+    /// Log one metadata line per wire event (`trace.rs`). Off by default: it
+    /// names methods and params keys for a capture, so it is opt-in.
+    pub wire_trace: bool,
 }
 
 impl Default for LoggingSection {
     fn default() -> Self {
         Self {
             level: "info".to_owned(),
+            wire_trace: false,
         }
     }
 }
@@ -223,6 +227,24 @@ impl FileConfig {
         // silently disabling logs.
         crate::logging::level_filter(&self.logging.level)?;
         Ok(())
+    }
+}
+
+/// Read `ORCA_RS_WIRE_TRACE` as an override of `[logging] wire_trace`.
+///
+/// Unset or empty keeps the file's value; `1`/`true`/`yes`/`on` turn the trace
+/// on and `0`/`false`/`no`/`off` turn it off. Anything else is an error, so a
+/// typo cannot silently leave a capture running.
+fn wire_trace_from_env(value: Option<&str>) -> Result<Option<bool>> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        other => bail!(
+            "ORCA_RS_WIRE_TRACE={other:?} is not a value; use 1/0, true/false, yes/no or on/off"
+        ),
     }
 }
 
@@ -260,6 +282,12 @@ impl Config {
             data_dir_flag,
             std::env::var_os("HOME").as_deref().map(Path::new),
         )?;
+        let mut logging = file.logging;
+        if let Some(enabled) =
+            wire_trace_from_env(std::env::var("ORCA_RS_WIRE_TRACE").ok().as_deref())?
+        {
+            logging.wire_trace = enabled;
+        }
         let workspaces_dir = file
             .server
             .workspaces_dir
@@ -269,7 +297,7 @@ impl Config {
             data_dir,
             workspaces_dir,
             server: file.server,
-            logging: file.logging,
+            logging,
             websocket: file.websocket,
         })
     }
@@ -507,6 +535,34 @@ mod tests {
         assert!(
             config.websocket.is_none(),
             "the transport is off by default"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_wire_trace_is_off_by_default_and_parses_from_the_file() -> Result<()> {
+        let config = FileConfig::default();
+        assert!(!config.logging.wire_trace, "the wire trace must be opt-in");
+
+        let config: FileConfig = toml::from_str("[logging]\nwire_trace = true\n")?;
+        assert!(config.logging.wire_trace);
+        Ok(())
+    }
+
+    #[test]
+    fn the_wire_trace_env_override_is_strict() -> Result<()> {
+        assert_eq!(wire_trace_from_env(None)?, None);
+        assert_eq!(wire_trace_from_env(Some(""))?, None);
+        assert_eq!(wire_trace_from_env(Some("   "))?, None);
+        for on in ["1", "true", "YES", "on"] {
+            assert_eq!(wire_trace_from_env(Some(on))?, Some(true), "{on}");
+        }
+        for off in ["0", "false", "No", "off"] {
+            assert_eq!(wire_trace_from_env(Some(off))?, Some(false), "{off}");
+        }
+        assert!(
+            wire_trace_from_env(Some("maybe")).is_err(),
+            "a typo must not silently leave a capture on"
         );
         Ok(())
     }

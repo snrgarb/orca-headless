@@ -92,6 +92,16 @@ fn shared_with_data_and_reauth(
         max_connections: DEFAULT_MAX_CONNECTIONS,
         reauth_interval,
         auth_limits: AuthFailureLimiter::default(),
+        wire_trace: false,
+    })
+}
+
+/// The same state with the wire trace switched on for one test.
+fn with_wire_trace(shared: Arc<Shared>) -> Arc<Shared> {
+    let inner = Arc::try_unwrap(shared).unwrap_or_else(|_| unreachable!("a freshly built Shared"));
+    Arc::new(Shared {
+        wire_trace: true,
+        ..inner
     })
 }
 
@@ -116,6 +126,7 @@ fn shared_with_limit(
         max_connections: DEFAULT_MAX_CONNECTIONS,
         reauth_interval: DEFAULT_REAUTH_INTERVAL,
         auth_limits: AuthFailureLimiter::default(),
+        wire_trace: false,
     })
 }
 
@@ -137,6 +148,7 @@ fn shared_with_cap(auth: Arc<dyn DeviceAuth>, max_connections: usize) -> Arc<Sha
         max_connections,
         reauth_interval: DEFAULT_REAUTH_INTERVAL,
         auth_limits: AuthFailureLimiter::default(),
+        wire_trace: false,
     })
 }
 
@@ -158,6 +170,7 @@ fn shared_with_idle(auth: Arc<dyn DeviceAuth>, idle_timeout: Duration) -> Arc<Sh
         max_connections: DEFAULT_MAX_CONNECTIONS,
         reauth_interval: DEFAULT_REAUTH_INTERVAL,
         auth_limits: AuthFailureLimiter::default(),
+        wire_trace: false,
     })
 }
 
@@ -179,6 +192,7 @@ fn shared_with_write_timeout(auth: Arc<dyn DeviceAuth>, write_timeout: Duration)
         max_connections: DEFAULT_MAX_CONNECTIONS,
         reauth_interval: DEFAULT_REAUTH_INTERVAL,
         auth_limits: AuthFailureLimiter::default(),
+        wire_trace: false,
     })
 }
 
@@ -205,6 +219,7 @@ fn shared_with_idle_and_reauth(
         max_connections: DEFAULT_MAX_CONNECTIONS,
         reauth_interval,
         auth_limits: AuthFailureLimiter::default(),
+        wire_trace: false,
     })
 }
 
@@ -240,6 +255,7 @@ fn shared_with_registry_idle(
         max_connections: DEFAULT_MAX_CONNECTIONS,
         reauth_interval,
         auth_limits: AuthFailureLimiter::default(),
+        wire_trace: false,
     })
 }
 
@@ -1160,9 +1176,111 @@ async fn a_ticket_can_be_exchanged_over_websocket_exactly_once() {
     task.abort();
 }
 
+#[tokio::test]
+async fn the_wire_trace_names_methods_and_never_leaks_secrets() {
+    const EXCHANGE_SECRET: &str = "lasting-token-SECRET-9f4c2a-do-not-log";
+    const HANDLE_SECRET: &str = "terminal-handle-SECRET-1b7e55";
+    const TEXT_SECRET: &str = "prompt-text-SECRET-3d90ff";
+    const UNKNOWN_METHOD: &str = "orcaRs.notARealMethod";
+
+    let capture = crate::logging::capture::logs();
+    let start = capture
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len();
+
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let shared = with_wire_trace(shared_with_data(auth, dir.path()));
+    let (addr, task) = serve(shared).await;
+
+    // Pairing: the ticket proves the access grant; the exchange registers a
+    // lasting token that is a secret in the request params.
+    let (mut client, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("handshake with the ticket");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    let exchange = json!({
+        "id": "exchange-trace",
+        "method": "pairing.exchangeTicket",
+        "params": {"deviceToken": EXCHANGE_SECRET},
+    });
+    send_sealed_request(&mut client, &exchange, KIND_TEXT).await;
+    assert_eq!(client.read_reply().await["ok"], true);
+
+    // A call whose params are secrets, and a method the runtime does not
+    // implement, on a session authenticated with the lasting token.
+    let (mut second, reply) = TestClient::connect(addr, token_auth(EXCHANGE_SECRET))
+        .await
+        .expect("handshake with the lasting token");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    let call = json!({
+        "id": "call-trace-7c1d",
+        "method": "terminal.send",
+        "params": {"terminal": HANDLE_SECRET, "text": TEXT_SECRET, "enter": true},
+    });
+    send_sealed_request(&mut second, &call, KIND_TEXT).await;
+    let reply = second.read_reply().await;
+    assert!(reply.get("ok").is_some(), "{reply}");
+
+    let unknown = json!({"id": "unknown-trace", "method": UNKNOWN_METHOD});
+    send_sealed_request(&mut second, &unknown, KIND_TEXT).await;
+    let reply = second.read_reply().await;
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["code"], "method_not_found", "{reply}");
+
+    // Close from the client so the trace also shows which side closed.
+    second.socket.close(None).await.expect("client close");
+    let _ = tokio::time::timeout(Duration::from_secs(5), second.socket.next()).await;
+
+    let text = {
+        let buffer = capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        String::from_utf8_lossy(&buffer[start..]).into_owned()
+    };
+
+    // The methods, the ids and the params *key names* are in the trace.
+    for expected in [
+        "event=accept",
+        "class=loopback",
+        "event=hello msg=e2ee_hello",
+        "event=e2ee msg=e2ee_auth",
+        "event=stage stage=auth outcome=ok",
+        "event=request id=exchange-trace method=pairing.exchangeTicket params=[deviceToken]",
+        "event=request id=call-trace-7c1d method=terminal.send params=[enter,terminal,text]",
+        "event=response id=call-trace-7c1d method=terminal.send",
+        "event=unsupported id=unknown-trace method=orcaRs.notARealMethod",
+        "event=frame dir=in kind=text",
+        "event=close",
+    ] {
+        assert!(
+            text.contains(expected),
+            "the trace must contain {expected:?}"
+        );
+    }
+
+    // No secret value is anywhere in the captured log.
+    for secret in [
+        ticket.token.as_str(),
+        EXCHANGE_SECRET,
+        HANDLE_SECRET,
+        TEXT_SECRET,
+        "lasting-token",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "the trace leaked a secret: {secret:?}"
+        );
+    }
+
+    task.abort();
+}
+
 /// A revalidation tick that lands while the exchange waits on its registry
-/// write must not abort the exchange: the write commits on a blocking thread,
-/// so dropping the reply would leave a registered device behind a 4001. The
+/// write must not abort the exchange: the write commits on a blocking thread,/// so dropping the reply would leave a registered device behind a 4001. The
 /// success receipt is delivered, then the spent session is closed.
 ///
 /// The exchange is really in flight: it pauses after its registry write until

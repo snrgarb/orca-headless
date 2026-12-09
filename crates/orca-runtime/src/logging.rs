@@ -29,6 +29,58 @@ pub fn init(level: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+pub mod capture {
+    //! Capture `tracing` output in-process for the wire-trace secrecy test.
+
+    use std::io::Write;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use tracing_subscriber::fmt::writer::MakeWriter;
+
+    static INSTALL: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Sink {
+        type Writer = Sink;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Install an `info`-level capture subscriber once and return its buffer.
+    pub fn logs() -> Arc<Mutex<Vec<u8>>> {
+        INSTALL
+            .get_or_init(|| {
+                let buffer = Arc::new(Mutex::new(Vec::new()));
+                let _ = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::INFO)
+                    .with_ansi(false)
+                    .with_writer(Sink(buffer.clone()))
+                    .try_init();
+                buffer
+            })
+            .clone()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
