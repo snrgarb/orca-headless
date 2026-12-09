@@ -29,15 +29,16 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// Create an isolated `ORCA_USER_DATA_PATH` under `/tmp`.
+    /// Create an isolated `ORCA_USER_DATA_PATH` in the system temp directory.
     ///
-    /// The temp directory is mode 0700 and short, so the unix socket stays well
-    /// under the ~107-byte path limit.
+    /// The temp directory is mode 0700 and its name is short, so the unix socket
+    /// stays well under the ~107-byte path limit. If the configured temp
+    /// directory is unusually deep, fall back to `/tmp` for length alone.
     pub fn new() -> Result<Self> {
         let data = tempfile::Builder::new()
             .prefix("orca-rs-conformance-")
-            .tempdir_in("/tmp")
-            .context("create harness temp dir under /tmp")?;
+            .tempdir_in(short_temp_root())
+            .context("create harness temp dir")?;
         let data_path = data.path().to_path_buf();
         std::fs::create_dir_all(data_path.join("xdg/run"))?;
         std::fs::create_dir_all(data_path.join("tmp"))?;
@@ -76,13 +77,7 @@ impl Harness {
     /// waits until `orca-runtime.json` appears and its socket accepts a
     /// connection.
     pub fn spawn_runtime(&mut self, command: &mut Command) -> Result<&mut Self> {
-        command.env_clear();
-        command.env("PATH", "/usr/bin:/bin");
-        command.env("HOME", self.data.path());
-        command.env("ORCA_USER_DATA_PATH", self.data.path());
-        command.env("XDG_CONFIG_HOME", self.data.path().join("xdg"));
-        command.env("XDG_RUNTIME_DIR", self.data.path().join("xdg/run"));
-        command.env("TMPDIR", self.data.path().join("tmp"));
+        cli::apply_isolated_env(command, self.data.path());
         command.current_dir(&self.cwd);
         let child = command
             .spawn()
@@ -195,6 +190,20 @@ impl Drop for Harness {
         // Drop the runtime (and join the stub's accept thread) while the temp
         // dir still exists; field order alone would remove the socket first.
         self.runtime = Runtime::None;
+    }
+}
+
+/// A temp root whose path still leaves room for the harness prefix, a random
+/// suffix and `/s.sock` under the ~107-byte unix socket limit.
+fn short_temp_root() -> PathBuf {
+    // "orca-rs-conformance-" (20) + a 10-char random suffix + "/s.sock" (7).
+    const OVERHEAD: usize = 37;
+    const SOCKET_LIMIT: usize = 100;
+    let root = std::env::temp_dir();
+    if root.as_os_str().as_encoded_bytes().len() + OVERHEAD <= SOCKET_LIMIT {
+        root
+    } else {
+        PathBuf::from("/tmp")
     }
 }
 
