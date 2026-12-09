@@ -52,6 +52,15 @@ fn shared(auth: Arc<dyn DeviceAuth>, policy: SourcePolicy) -> Arc<Shared> {
 /// Shared state whose handler registry uses a test-owned data folder, so
 /// pairing handlers read and write only that folder.
 fn shared_with_data(auth: Arc<dyn DeviceAuth>, data_dir: &std::path::Path) -> Arc<Shared> {
+    shared_with_data_and_reauth(auth, data_dir, DEFAULT_REAUTH_INTERVAL)
+}
+
+/// Like [`shared_with_data`], with a short credential-revalidation interval.
+fn shared_with_data_and_reauth(
+    auth: Arc<dyn DeviceAuth>,
+    data_dir: &std::path::Path,
+    reauth_interval: Duration,
+) -> Arc<Shared> {
     let data_dir = data_dir.to_path_buf();
     Arc::new(Shared {
         info: runtime_info(),
@@ -74,6 +83,7 @@ fn shared_with_data(auth: Arc<dyn DeviceAuth>, data_dir: &std::path::Path) -> Ar
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        reauth_interval,
         auth_limits: AuthFailureLimiter::default(),
     })
 }
@@ -97,6 +107,7 @@ fn shared_with_limit(
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        reauth_interval: DEFAULT_REAUTH_INTERVAL,
         auth_limits: AuthFailureLimiter::default(),
     })
 }
@@ -117,6 +128,7 @@ fn shared_with_cap(auth: Arc<dyn DeviceAuth>, max_connections: usize) -> Arc<Sha
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
         max_connections,
+        reauth_interval: DEFAULT_REAUTH_INTERVAL,
         auth_limits: AuthFailureLimiter::default(),
     })
 }
@@ -137,6 +149,7 @@ fn shared_with_idle(auth: Arc<dyn DeviceAuth>, idle_timeout: Duration) -> Arc<Sh
         idle_timeout,
         write_timeout: WRITE_TIMEOUT,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        reauth_interval: DEFAULT_REAUTH_INTERVAL,
         auth_limits: AuthFailureLimiter::default(),
     })
 }
@@ -157,6 +170,7 @@ fn shared_with_write_timeout(auth: Arc<dyn DeviceAuth>, write_timeout: Duration)
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         write_timeout,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        reauth_interval: DEFAULT_REAUTH_INTERVAL,
         auth_limits: AuthFailureLimiter::default(),
     })
 }
@@ -1008,7 +1022,7 @@ async fn a_ticket_can_be_exchanged_over_websocket_exactly_once() {
     let request = json!({
         "id": "exchange",
         "method": "pairing.exchangeTicket",
-        "params": {"deviceToken": "lasting-token-0001"},
+        "params": {"deviceToken": "lasting-token-0001-abcdefghijklmnop"},
     });
     send_sealed_request(&mut client, &request, KIND_TEXT).await;
     let reply = client.read_reply().await;
@@ -1019,16 +1033,18 @@ async fn a_ticket_can_be_exchanged_over_websocket_exactly_once() {
     let request = json!({
         "id": "again",
         "method": "pairing.exchangeTicket",
-        "params": {"deviceToken": "lasting-token-0002"},
+        "params": {"deviceToken": "lasting-token-0002-abcdefghijklmnop"},
     });
+    // The first exchange replaced this session's offer credential with the
+    // lasting token, so the offer token is now spent: the next request is
+    // refused at revalidation and the session is closed instead of dispatched.
     send_sealed_request(&mut client, &request, KIND_TEXT).await;
-    let reply = client.read_reply().await;
-    assert_eq!(reply["ok"], false);
-    assert_eq!(reply["error"]["code"], "unauthorized");
+    expect_close(&mut client.socket, CLOSE_UNAUTHORIZED).await;
 
-    let (mut second, reply) = TestClient::connect(addr, token_auth("lasting-token-0001"))
-        .await
-        .expect("handshake with the lasting token");
+    let (mut second, reply) =
+        TestClient::connect(addr, token_auth("lasting-token-0001-abcdefghijklmnop"))
+            .await
+            .expect("handshake with the lasting token");
     assert_eq!(reply["type"], "e2ee_authenticated");
 
     let request = json!({"id": "status", "method": "status.get"});
@@ -1111,5 +1127,130 @@ async fn registering_a_device_key_enables_the_proof_handshake() {
     assert_eq!(reply["type"], "e2ee_authenticated");
     proof_client.send_request("proof-status").await;
     assert_eq!(proof_client.read_reply().await["ok"], true);
+    task.abort();
+}
+
+/// Seed a lasting device credential from a ticket, exactly as pairing does.
+fn seed_lasting_device(dir: &std::path::Path, token: &str) -> (DeviceRegistry, String) {
+    let registry = DeviceRegistry::new(dir);
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    registry
+        .exchange_ticket(&ticket.device_id, token)
+        .expect("exchange")
+        .expect("consumed");
+    (registry, ticket.device_id)
+}
+
+async fn expect_close(socket: &mut ClientSocket, code: u16) {
+    let message = next_message(socket).await;
+    assert_eq!(
+        close_code(&message),
+        Some(code),
+        "expected close {code}, got {message:?}"
+    );
+}
+
+/// (a) A revoked device's already-open session is refused on its next request.
+#[tokio::test]
+async fn a_revoked_device_is_closed_on_its_next_request() {
+    let dir = tempfile::tempdir().expect("temp");
+    let token = "lasting-token-revoke-abcdefghijklmnop";
+    let (registry, device_id) = seed_lasting_device(dir.path(), token);
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data(auth, dir.path())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(token))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    // The session works before the revoke.
+    client.send_request("before").await;
+    assert_eq!(client.read_reply().await["ok"], true);
+
+    assert!(registry.revoke(&device_id).expect("revoke"));
+    client.send_request("after").await;
+    expect_close(&mut client.socket, CLOSE_UNAUTHORIZED).await;
+    task.abort();
+}
+
+/// (b) An idle-but-open session of a revoked device is closed by the timer.
+#[tokio::test]
+async fn a_revoked_device_is_closed_by_the_revalidation_timer() {
+    let dir = tempfile::tempdir().expect("temp");
+    let token = "lasting-token-idle-abcdefghijklmnop";
+    let (registry, device_id) = seed_lasting_device(dir.path(), token);
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data_and_reauth(
+        auth,
+        dir.path(),
+        Duration::from_millis(100),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(token))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    assert!(registry.revoke(&device_id).expect("revoke"));
+
+    // Send nothing: only the timer can close this session.
+    let message = next_message(&mut client.socket).await;
+    assert_eq!(
+        close_code(&message),
+        Some(CLOSE_UNAUTHORIZED),
+        "an idle revoked session must be closed, got {message:?}"
+    );
+    task.abort();
+}
+
+/// (c) A session on an offer token dies when another session exchanges it.
+#[tokio::test]
+async fn an_exchanged_offer_token_closes_the_other_open_session() {
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data(auth, dir.path())).await;
+
+    let (mut first, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("first handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    let (mut second, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("second handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let request = json!({
+        "id": "exchange",
+        "method": "pairing.exchangeTicket",
+        "params": {"deviceToken": "lasting-token-exchanged-abcdefghijklmnop"},
+    });
+    send_sealed_request(&mut second, &request, KIND_TEXT).await;
+    assert_eq!(second.read_reply().await["ok"], true);
+
+    // The first session still holds the offer credential, which is now spent.
+    first.send_request("after-exchange").await;
+    expect_close(&mut first.socket, CLOSE_UNAUTHORIZED).await;
+    task.abort();
+}
+
+/// (d) A session on an offer token dies when the ticket expires.
+#[tokio::test]
+async fn an_expired_offer_token_closes_an_open_session() {
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 1).expect("issue with a 1s TTL");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data(auth, dir.path())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    client.send_request("after-expiry").await;
+    expect_close(&mut client.socket, CLOSE_UNAUTHORIZED).await;
     task.abort();
 }

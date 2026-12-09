@@ -83,6 +83,14 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default post-auth idle timeout: a session that sends nothing for this long
 /// is closed so it does not hold a permit forever.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Default interval at which an open session re-reads its credential.
+///
+/// Authentication happens once, but revocation, ticket exchange, ticket expiry
+/// and offer rotation all invalidate a credential while the socket is open. The
+/// `orca-devices.json` file is tiny and re-read per check (the same read that
+/// authentication uses), so a short interval keeps a revoked device's idle
+/// session from outliving the decision by more than this long.
+pub const DEFAULT_REAUTH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The runtime's WebSocket settings.
 #[derive(Debug, Clone)]
@@ -93,6 +101,8 @@ pub struct WebSocketSettings {
     pub idle_timeout: Duration,
     pub write_timeout: Duration,
     pub max_connections: usize,
+    /// How often an open session re-validates its credential while idle.
+    pub reauth_interval: Duration,
 }
 
 impl WebSocketSettings {
@@ -105,6 +115,7 @@ impl WebSocketSettings {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             write_timeout: WRITE_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            reauth_interval: DEFAULT_REAUTH_INTERVAL,
         }
     }
 }
@@ -120,8 +131,20 @@ struct Shared {
     idle_timeout: Duration,
     write_timeout: Duration,
     max_connections: usize,
+    /// How often an open session re-validates its credential.
+    reauth_interval: Duration,
     /// Failed-authentication budget per source address.
     auth_limits: AuthFailureLimiter,
+}
+
+/// What authenticated a session, kept so every request can be re-checked.
+///
+/// The transport re-reads the registry through [`DeviceAuth`] on each request:
+/// a revoked device, a rotated token or an expired/exchanged ticket must end an
+/// already-open session, not just refuse the next connection.
+struct SessionAuth {
+    device_id: String,
+    credential: Credential,
 }
 
 /// The process-wide log gates: a peer that connects in a loop must not be able
@@ -157,6 +180,9 @@ impl WebSocketServer {
                 idle_timeout: settings.idle_timeout,
                 write_timeout: settings.write_timeout,
                 max_connections: settings.max_connections,
+                // A zero interval would make `interval_at` panic; keep the
+                // revalidation timer harmless if a caller forgets to set one.
+                reauth_interval: settings.reauth_interval.max(Duration::from_millis(1)),
                 auth_limits: AuthFailureLimiter::default(),
             }),
         }
@@ -404,7 +430,7 @@ async fn run_session(
 
     let mut inbound = 0u64;
     let mut outbound = 0u64;
-    let Some(device_id) = authenticate(socket, shared, &keys, &mut inbound, &mut outbound).await?
+    let Some(session) = authenticate(socket, shared, &keys, &mut inbound, &mut outbound).await?
     else {
         // One source guessing tokens is what the limiter is for: count the
         // attempt, then close. Ten inside a minute and the next connection is
@@ -415,7 +441,7 @@ async fn run_session(
     };
     shared.auth_limits.record_success(peer_ip);
 
-    request_loop(socket, shared, &keys, inbound, outbound, &device_id).await
+    request_loop(socket, shared, &keys, inbound, outbound, &session, peer_ip).await
 }
 
 /// Read the sealed `e2ee_auth`, verify it, and send the sealed reply.
@@ -424,13 +450,16 @@ async fn run_session(
 /// the caller counts that as a failed attempt and closes with 4001. A frame that
 /// cannot be decrypted is treated the same way: the handshake is not yet a
 /// session, so there is nothing else to rate-limit.
+///
+/// On success the credential itself is kept in [`SessionAuth`] so every later
+/// request can re-run the same registry read (see [`revalidate_session`]).
 async fn authenticate(
     socket: &mut WebSocketStream<TcpStream>,
     shared: &Shared,
     keys: &SessionKeys,
     inbound: &mut u64,
     outbound: &mut u64,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<SessionAuth>> {
     let Some(message) = receive_message(socket, shared.handshake_timeout).await? else {
         return Ok(None);
     };
@@ -513,11 +542,14 @@ async fn authenticate(
         return Ok(None);
     }
 
-    match verify_credential(shared, keys, auth.credential).await {
+    match verify_credential(shared, keys, auth.credential.clone()).await {
         Some(device_id) => {
             let reply = e2ee::authenticated_reply(&keys.transcript_hash).to_string();
             send_sealed_text(socket, keys, outbound, &reply, shared.write_timeout).await?;
-            Ok(Some(device_id))
+            Ok(Some(SessionAuth {
+                device_id,
+                credential: auth.credential,
+            }))
         }
         None => {
             reject_auth(
@@ -569,6 +601,43 @@ async fn verify_credential(
     verified
 }
 
+/// Re-run the authentication check for an already-open session.
+///
+/// The registry is re-read (per the [`DeviceAuth`] contract), so this observes a
+/// revoke, a rotated token, an exchanged or expired offer ticket, or an offer
+/// rotated away with `pairing.createOffer {rotate: true}`. It runs on
+/// `spawn_blocking` because it is a file read, exactly like authentication, and
+/// is deliberately cheap: `orca-devices.json` is capped at 1 MiB, a token check
+/// hashes the presented token once, and a proof session repeats the Ed25519
+/// verification it authenticated with.
+async fn revalidate_session(shared: &Shared, keys: &SessionKeys, session: &SessionAuth) -> bool {
+    let auth = Arc::clone(&shared.auth);
+    let expected = session.device_id.clone();
+    let verified = match &session.credential {
+        Credential::Token(token) => {
+            let token = token.clone();
+            tokio::task::spawn_blocking(move || auth.verify_token(token.as_str()))
+                .await
+                .unwrap_or(None)
+        }
+        Credential::Proof {
+            device_id,
+            signature,
+        } => {
+            // The proof is over the original transcript, so replaying the same
+            // message is enough to prove the key is still registered on a
+            // device that still exists and is not revoked.
+            let device_id = device_id.clone();
+            let signature = signature.clone();
+            let message = e2ee::device_proof_message("auth", &keys.transcript_hash);
+            tokio::task::spawn_blocking(move || auth.verify_proof(&device_id, &message, &signature))
+                .await
+                .unwrap_or(None)
+        }
+    };
+    verified.as_deref() == Some(expected.as_str())
+}
+
 async fn reject_auth(
     socket: &mut WebSocketStream<TcpStream>,
     keys: &SessionKeys,
@@ -591,13 +660,31 @@ async fn request_loop(
     keys: &SessionKeys,
     mut inbound: u64,
     mut outbound: u64,
-    device_id: &str,
+    session: &SessionAuth,
+    peer_ip: IpAddr,
 ) -> io::Result<()> {
     let mut failures = 0u32;
+    // A quiet session still holds a permit and a live credential, so re-check
+    // it on a short timer as well as before every request.
+    let mut reauth = interval_at(
+        Instant::now() + shared.reauth_interval,
+        shared.reauth_interval,
+    );
+    reauth.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         // An authenticated session that goes quiet is closed after the idle
         // timeout instead of pinning a connection permit forever.
-        let Some(message) = receive_message(socket, shared.idle_timeout).await? else {
+        let message = tokio::select! {
+            biased;
+            _ = reauth.tick() => {
+                if !revalidate_session(shared, keys, session).await {
+                    return close_credential_expired(socket, shared.write_timeout).await;
+                }
+                continue;
+            }
+            received = receive_message(socket, shared.idle_timeout) => received?,
+        };
+        let Some(message) = message else {
             return Ok(());
         };
         let payload = match message {
@@ -675,8 +762,38 @@ async fn request_loop(
             .await?;
             return Ok(());
         }
-        dispatch(socket, shared, keys, &mut outbound, &payload, device_id).await?;
+        // Authentication is not a one-time decision: the same registry read is
+        // repeated before every dispatched request, so a credential that was
+        // revoked, exchanged, expired or rotated away cannot answer even once
+        // after the change.
+        if !revalidate_session(shared, keys, session).await {
+            return close_credential_expired(socket, shared.write_timeout).await;
+        }
+        dispatch(
+            socket,
+            shared,
+            keys,
+            &mut outbound,
+            &payload,
+            session,
+            peer_ip,
+        )
+        .await?;
     }
+}
+
+/// Close a session whose credential stopped being valid after authentication.
+async fn close_credential_expired(
+    socket: &mut WebSocketStream<TcpStream>,
+    timeout: Duration,
+) -> io::Result<()> {
+    send_close(
+        socket,
+        CLOSE_UNAUTHORIZED,
+        "the device credential is no longer valid",
+        timeout,
+    )
+    .await
 }
 
 async fn close_after_failures(
@@ -706,7 +823,8 @@ async fn dispatch(
     keys: &SessionKeys,
     outbound: &mut u64,
     payload: &[u8],
-    device_id: &str,
+    session: &SessionAuth,
+    peer_ip: IpAddr,
 ) -> io::Result<()> {
     match frame::parse_frame(payload) {
         ParsedFrame::Reject { id, error } => {
@@ -723,15 +841,12 @@ async fn dispatch(
         ParsedFrame::Request(request) => {
             // `authToken` in the envelope is ignored here: the device is
             // authenticated by the E2EE session, not by the local token.
-            let context = CallContext::remote(device_id);
-            let Some(handler) =
-                shared
-                    .registry
-                    .call_from(&context, &request.method, request.params)
-            else {
+            let context = CallContext::remote(&session.device_id);
+            let method = request.method;
+            let Some(handler) = shared.registry.call_from(&context, &method, request.params) else {
                 let error = RpcError::new(
                     codes::METHOD_NOT_FOUND,
-                    format!("Method {} is not supported by orca-rs", request.method),
+                    format!("Method {method} is not supported by orca-rs"),
                 );
                 let reply = Response::failure(request.id, error, &shared.info.runtime_id);
                 return send_sealed_text(
@@ -755,6 +870,18 @@ async fn dispatch(
                             Ok(result) => result,
                             Err(_) => Err(RpcError::new(codes::INTERNAL_ERROR, frame::INTERNAL_FAILURE)),
                         };
+                        // A refused ticket exchange is a credential-guessing
+                        // attempt: count it against the source's budget like a
+                        // failed authentication, so "already registered" cannot
+                        // be used as a free oracle.
+                        if method == "pairing.exchangeTicket"
+                            && result
+                                .as_ref()
+                                .err()
+                                .is_some_and(|error| error.code == codes::UNAUTHORIZED)
+                        {
+                            shared.auth_limits.record_failure(peer_ip);
+                        }
                         let reply = match result {
                             Ok(result) => Response::success(request.id, result, &shared.info.runtime_id),
                             Err(error) => Response::failure(request.id, error, &shared.info.runtime_id),

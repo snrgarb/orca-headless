@@ -9,7 +9,7 @@
 //! distinct addresses evicts the oldest entries instead of growing the map.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,38 @@ struct Inner {
     sources: HashMap<IpAddr, SourceState>,
     /// Insertion order, so eviction and sweeping can start at the oldest entry.
     order: VecDeque<IpAddr>,
+    /// Set when the table is so full of blocked sources that a new one cannot
+    /// be tracked. Every untracked source is then refused until it elapses:
+    /// a short global backoff instead of dropping an attacker's block.
+    saturated_until: Option<Instant>,
+}
+
+impl Inner {
+    fn is_currently_blocked(&self, source: IpAddr, now: Instant) -> bool {
+        self.sources
+            .get(&source)
+            .and_then(|state| state.blocked_until)
+            .is_some_and(|until| until > now)
+    }
+}
+
+/// The limiter's key for a source address.
+///
+/// IPv4 is per-address. IPv6 is per **/64**: a single subscriber usually owns a
+/// whole /64, so keying on the full 128-bit address would let a client rotate
+/// the low bits and get a fresh budget per connection. An IPv4-mapped IPv6
+/// address is the same peer as its IPv4 form, so both map to the IPv4 key.
+fn source_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                const LOW_64: u128 = u64::MAX as u128;
+                IpAddr::V6(Ipv6Addr::from(v6.to_bits() & !LOW_64))
+            }
+        },
+    }
 }
 
 /// A bounded, per-source limiter for failed authentication attempts.
@@ -91,6 +123,7 @@ impl AuthFailureLimiter {
             inner: Mutex::new(Inner {
                 sources: HashMap::new(),
                 order: VecDeque::new(),
+                saturated_until: None,
             }),
             limit: limit.max(1),
             window,
@@ -109,20 +142,29 @@ impl AuthFailureLimiter {
     }
 
     pub fn blocked_for_at(&self, source: IpAddr, now: Instant) -> Option<Duration> {
+        let source = source_key(source);
         let mut inner = self.lock();
-        let state = inner.sources.get_mut(&source)?;
-        match state.blocked_until {
-            Some(until) if until > now => Some(until.saturating_duration_since(now)),
-            Some(_) => {
-                // The block elapsed: start a fresh window rather than counting
-                // the failures that caused the block all over again.
-                state.blocked_until = None;
-                state.failures = 0;
-                state.window_start = now;
-                None
-            }
-            None => None,
+        if let Some(state) = inner.sources.get_mut(&source) {
+            return match state.blocked_until {
+                Some(until) if until > now => Some(until.saturating_duration_since(now)),
+                Some(_) => {
+                    // The block elapsed: start a fresh window rather than
+                    // counting the failures that caused the block all over
+                    // again.
+                    state.blocked_until = None;
+                    state.failures = 0;
+                    state.window_start = now;
+                    None
+                }
+                None => None,
+            };
         }
+        // An untracked source is normally allowed. Only the saturated state (the
+        // table is full of still-blocked sources) refuses it.
+        inner
+            .saturated_until
+            .filter(|until| *until > now)
+            .map(|until| until.saturating_duration_since(now))
     }
 
     /// Count one failed `e2ee_auth` from `source`.
@@ -131,10 +173,23 @@ impl AuthFailureLimiter {
     }
 
     pub fn record_failure_at(&self, source: IpAddr, now: Instant) {
+        let source = source_key(source);
         let mut inner = self.lock();
         inner.sweep(now, self.window, self.max_sources);
-        if !inner.sources.contains_key(&source) {
-            inner.insert(source, SourceState::new(now), self.max_sources);
+        if !inner.sources.contains_key(&source)
+            && !inner.insert(
+                source,
+                SourceState::new(now),
+                self.max_sources,
+                now,
+                self.block_base,
+            )
+        {
+            // Refused a slot because every tracked source is still blocked:
+            // `saturated_until` now refuses this source (and every other
+            // untracked one) for a short backoff, so the flood cannot buy an
+            // attacker a fresh budget by evicting its own block.
+            return;
         }
         let Some(state) = inner.sources.get_mut(&source) else {
             return;
@@ -161,6 +216,7 @@ impl AuthFailureLimiter {
 
     /// A successful authentication clears the source entirely.
     pub fn record_success(&self, source: IpAddr) {
+        let source = source_key(source);
         let mut inner = self.lock();
         if inner.sources.remove(&source).is_some() {
             inner.order.retain(|entry| *entry != source);
@@ -181,15 +237,36 @@ impl AuthFailureLimiter {
 }
 
 impl Inner {
-    fn insert(&mut self, source: IpAddr, state: SourceState, max_sources: usize) {
+    /// Track `source`, evicting only sources that are **not** currently blocked.
+    ///
+    /// Returns `false` when every entry is blocked and the table is full: in
+    /// that case the caller sets `saturated_until` and refuses untracked sources
+    /// for a short backoff, rather than deleting a block the flood was meant to
+    /// erase.
+    fn insert(
+        &mut self,
+        source: IpAddr,
+        state: SourceState,
+        max_sources: usize,
+        now: Instant,
+        block_base: Duration,
+    ) -> bool {
         while self.sources.len() >= max_sources {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
+            let victim = self
+                .order
+                .iter()
+                .copied()
+                .find(|candidate| !self.is_currently_blocked(*candidate, now));
+            let Some(victim) = victim else {
+                self.saturated_until = Some(now + block_base);
+                return false;
             };
-            self.sources.remove(&oldest);
+            self.sources.remove(&victim);
+            self.order.retain(|entry| *entry != victim);
         }
         self.order.push_back(source);
         self.sources.insert(source, state);
+        true
     }
 
     /// Drop expired entries once the map has grown, so a long-lived server does
@@ -381,6 +458,79 @@ mod tests {
             "tracked {} sources, cap is 8",
             limiter.tracked_sources()
         );
+    }
+
+    #[test]
+    fn a_blocked_source_survives_a_flood_of_new_sources() {
+        let limiter = limiter();
+        let now = Instant::now();
+        let blocked = ip(1);
+        for _ in 0..3 {
+            limiter.record_failure_at(blocked, now);
+        }
+        assert!(limiter.blocked_for_at(blocked, now).is_some());
+
+        // Eviction used to be oldest-first, so this flood deleted the block.
+        for n in 0..1100u32 {
+            let source = IpAddr::V4(Ipv4Addr::new(10, 1, (n / 256) as u8, (n % 256) as u8));
+            limiter.record_failure_at(source, now);
+        }
+        assert!(
+            limiter.blocked_for_at(blocked, now).is_some(),
+            "a blocked source must not be evicted by a flood"
+        );
+    }
+
+    #[test]
+    fn a_table_full_of_blocks_refuses_new_sources() {
+        let limiter = limiter();
+        let now = Instant::now();
+        // Block every slot (max_sources = 8).
+        for last in 1..=8u8 {
+            for _ in 0..3 {
+                limiter.record_failure_at(ip(last), now);
+            }
+        }
+        // A new source cannot be tracked while every entry is blocked.
+        limiter.record_failure_at(ip(9), now);
+        assert!(
+            limiter.blocked_for_at(ip(9), now).is_some(),
+            "an untracked source is refused while the table is full of blocks"
+        );
+        assert!(limiter.tracked_sources() <= 8);
+        // The backoff is short, not permanent.
+        let later = now + Duration::from_secs(31);
+        assert_eq!(limiter.blocked_for_at(ip(9), later), None);
+    }
+
+    #[test]
+    fn ipv6_sources_are_keyed_on_their_64_prefix() {
+        let limiter = limiter();
+        let now = Instant::now();
+        let first: IpAddr = "2001:db8:1:2::1".parse().expect("an IPv6 address");
+        for _ in 0..3 {
+            limiter.record_failure_at(first, now);
+        }
+        let sibling: IpAddr = "2001:db8:1:2:aaaa::2".parse().expect("an IPv6 address");
+        assert!(
+            limiter.blocked_for_at(sibling, now).is_some(),
+            "the same /64 must share the block"
+        );
+        let other: IpAddr = "2001:db8:1:3::1".parse().expect("an IPv6 address");
+        assert_eq!(limiter.blocked_for_at(other, now), None);
+        assert_eq!(limiter.tracked_sources(), 1, "one /64 is one entry");
+    }
+
+    #[test]
+    fn an_ipv4_mapped_source_shares_the_ipv4_entry() {
+        let limiter = limiter();
+        let now = Instant::now();
+        let mapped: IpAddr = "::ffff:10.0.0.9".parse().expect("a mapped address");
+        for _ in 0..3 {
+            limiter.record_failure_at(mapped, now);
+        }
+        assert!(limiter.blocked_for_at(ip(9), now).is_some());
+        assert_eq!(limiter.tracked_sources(), 1);
     }
 
     #[test]

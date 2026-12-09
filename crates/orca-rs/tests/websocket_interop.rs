@@ -24,7 +24,7 @@ fn write_websocket_config(dir: &Path) -> Result<std::path::PathBuf> {
     let path = dir.join("orca-websocket.toml");
     std::fs::write(
         &path,
-        "[websocket]\nbind = \"127.0.0.1\"\nport = 0\nrefuse_public = true\n",
+        "[websocket]\nbind = \"127.0.0.1\"\nport = 0\nrefuse_public = true\n\n[logging]\nlevel = \"debug\"\n",
     )
     .with_context(|| format!("write {}", path.display()))?;
     Ok(path)
@@ -199,9 +199,20 @@ fn stock_cli_saves_a_pairing_code_and_reconnects_with_the_exchanged_token() -> R
     }
 
     let config = write_websocket_config(harness.data_dir())?;
+    // Keep the runtime's own logging, so a failed run can print the log tail.
+    let log_path = harness.data_dir().join("runtime.log");
+    let log_file = std::fs::File::create(&log_path).context("create the runtime log")?;
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_orca-rs"));
     command.arg("serve").arg("--config").arg(&config);
+    command.stdout(log_file.try_clone()?);
+    command.stderr(log_file);
     harness.spawn_runtime(&mut command)?;
+    let mut diagnostics = Tc10Diagnostics {
+        data_dir: harness.data_dir().to_path_buf(),
+        log_path: log_path.clone(),
+        cli_outputs: Vec::new(),
+        armed: true,
+    };
     wait_for_websocket(&harness, Duration::from_secs(20))?;
 
     // `orca-rs pair` must go through the local socket, not write the registry.
@@ -245,6 +256,7 @@ fn stock_cli_saves_a_pairing_code_and_reconnects_with_the_exchanged_token() -> R
             &code,
         ],
     )?;
+    diagnostics.record("orca environment add", &add.1);
     assert_eq!(add.0, Some(0), "environment add failed:\n{}", add.1);
     assert!(
         client_dir.join("orca-environments.json").exists(),
@@ -256,6 +268,7 @@ fn stock_cli_saves_a_pairing_code_and_reconnects_with_the_exchanged_token() -> R
         &client_dir,
         &["--environment", "tc10", "status", "--json"],
     )?;
+    diagnostics.record("orca --environment tc10 status", &status.1);
     assert_eq!(status.0, Some(0), "paired status failed:\n{}", status.1);
     let envelope: serde_json::Value = serde_json::from_str(&status.1)
         .with_context(|| format!("no JSON from the paired status:\n{}", status.1))?;
@@ -300,6 +313,7 @@ fn stock_cli_saves_a_pairing_code_and_reconnects_with_the_exchanged_token() -> R
         &client_dir,
         &["--environment", "tc10", "status", "--json"],
     )?;
+    diagnostics.record("orca --environment tc10 status (revoked)", &refused.1);
     assert_ne!(refused.0, Some(0), "a revoked device must be refused");
     assert!(
         refused.1.contains("rejected the pairing token")
@@ -308,7 +322,68 @@ fn stock_cli_saves_a_pairing_code_and_reconnects_with_the_exchanged_token() -> R
         "unexpected refusal output: {}",
         refused.1
     );
+    diagnostics.armed = false;
     Ok(())
+}
+
+/// Print everything needed to diagnose a TC-10 failure, including the stock
+/// CLI's full output, a redacted registry (no token digests) and the runtime
+/// log tail. Disarmed on success; runs on a panic and on an `Err` return.
+struct Tc10Diagnostics {
+    data_dir: std::path::PathBuf,
+    log_path: std::path::PathBuf,
+    cli_outputs: Vec<(String, String)>,
+    armed: bool,
+}
+
+impl Tc10Diagnostics {
+    fn record(&mut self, label: &str, output: &str) {
+        self.cli_outputs.push((label.to_owned(), output.to_owned()));
+    }
+}
+
+impl Drop for Tc10Diagnostics {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        eprintln!("\n===== OR-09 TC-10 diagnostics (the test failed) =====");
+        for (label, output) in &self.cli_outputs {
+            eprintln!("--- stock CLI: {label} ---\n{output}");
+        }
+        eprintln!("--- redacted device registry ---");
+        match orca_runtime::pairing::DeviceRegistry::new(&self.data_dir).list() {
+            Ok(devices) if devices.is_empty() => eprintln!("(empty)"),
+            Ok(devices) => {
+                for device in devices {
+                    eprintln!(
+                        "id={} name={:?} revoked={} pendingTicket={} ticketExpiresAt={:?} created={} lastSeen={:?} hasPublicKey={}",
+                        device.device_id,
+                        device.name,
+                        device.is_revoked(),
+                        device.is_ticket() && !device.ticket_expired(orca_runtime::time::now_millis()),
+                        device.ticket_expires_at,
+                        device.created_at,
+                        device.last_seen_at,
+                        device.public_key_b64.is_some(),
+                    );
+                }
+            }
+            Err(error) => eprintln!("(registry unreadable: {error})"),
+        }
+        eprintln!("--- runtime log tail ---");
+        match std::fs::read_to_string(&self.log_path) {
+            Ok(text) => {
+                let mut lines = text.lines().rev().take(80).collect::<Vec<_>>();
+                lines.reverse();
+                for line in lines {
+                    eprintln!("{line}");
+                }
+            }
+            Err(error) => eprintln!("(no runtime log: {error})"),
+        }
+        eprintln!("===== end TC-10 diagnostics =====\n");
+    }
 }
 
 /// D5: `orca-rs pair --scope mobile` is refused before it connects anywhere.

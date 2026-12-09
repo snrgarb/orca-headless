@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context as _, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
@@ -324,7 +325,23 @@ impl DeviceRegistry {
         let decoded = decode_canonical_base64(public_key_b64)
             .filter(|bytes| bytes.len() == 32)
             .context("publicKeyB64 is not a 32-byte canonical base64 key")?;
-        let key = STANDARD.encode(decoded);
+        let key_bytes: [u8; 32] = decoded
+            .as_slice()
+            .try_into()
+            .context("publicKeyB64 is not a 32-byte canonical base64 key")?;
+        // `from_bytes` decompresses the point and refuses a non-canonical Y
+        // coordinate; `is_weak` refuses the identity and the other small-order
+        // points. Storing one would be useless (strict verification rejects it
+        // at auth) and would let a caller probe for a record whose key is junk.
+        if !is_canonical_ed25519_encoding(&key_bytes) {
+            bail!("publicKeyB64 is not a canonical Ed25519 point");
+        }
+        let verifying =
+            VerifyingKey::from_bytes(&key_bytes).context("publicKeyB64 is not an Ed25519 point")?;
+        if verifying.is_weak() {
+            bail!("publicKeyB64 is a small-order Ed25519 key");
+        }
+        let key = STANDARD.encode(verifying.to_bytes());
         self.mutate(|document| {
             let Some(record) = document
                 .devices
@@ -590,6 +607,28 @@ impl DevicesFile {
         }
         Ok(())
     }
+}
+
+/// A compressed Ed25519 point is canonical only when its Y coordinate (the low
+/// 255 bits, little-endian) is below the field prime `2^255 - 19`.
+fn is_canonical_ed25519_encoding(bytes: &[u8; 32]) -> bool {
+    // `p = 2^255 - 19`, little-endian.
+    const P: [u8; 32] = [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    let mut y = *bytes;
+    y[31] &= 0x7f;
+    for index in (0..32).rev() {
+        if y[index] < P[index] {
+            return true;
+        }
+        if y[index] > P[index] {
+            return false;
+        }
+    }
+    false
 }
 
 /// `sha256:<lowercase hex>` of a token.
@@ -974,5 +1013,46 @@ mod tests {
         assert!(!registry
             .set_public_key("dev-missing", &STANDARD.encode([1u8; 32]))
             .expect("missing device"));
+    }
+
+    #[test]
+    fn small_order_and_non_canonical_public_keys_are_refused() {
+        let dir = dir();
+        seed_device(dir.path(), "dev-key", None, None).expect("seed");
+        let registry = DeviceRegistry::new(dir.path());
+
+        // The identity point (order 1) and an order-8 torsion point.
+        let identity = STANDARD.encode([
+            1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ]);
+        let order_eight: [u8; 32] = [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x05,
+        ];
+        assert!(
+            registry.set_public_key("dev-key", &identity).is_err(),
+            "the identity point must be refused"
+        );
+        assert!(
+            registry
+                .set_public_key("dev-key", &STANDARD.encode(order_eight))
+                .is_err(),
+            "an order-8 point must be refused"
+        );
+        // Every byte above 2^255-19 is a non-canonical encoding.
+        assert!(registry
+            .set_public_key("dev-key", &STANDARD.encode([0xffu8; 32]))
+            .is_err());
+
+        // A real key still registers.
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        assert!(registry
+            .set_public_key(
+                "dev-key",
+                &STANDARD.encode(signing.verifying_key().to_bytes())
+            )
+            .expect("register"));
     }
 }

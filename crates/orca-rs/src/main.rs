@@ -152,7 +152,8 @@ async fn devices(command: DevicesCommand) -> Result<()> {
                 let name = device
                     .get("name")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("-");
+                    .map(escaped_name)
+                    .unwrap_or_else(|| "-".to_owned());
                 let state =
                     if device.get("revoked").and_then(serde_json::Value::as_bool) == Some(true) {
                         "revoked"
@@ -195,6 +196,22 @@ async fn devices(command: DevicesCommand) -> Result<()> {
             }
         }
     }
+}
+
+/// Escape control characters so a device name can never move the cursor.
+///
+/// Registration already strips them, but an older registry (or a hand-edited
+/// file) may still contain one: escaping at print time is defence in depth.
+fn escaped_name(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character.is_control() {
+            escaped.push_str(&format!("\\u{{{:x}}}", character as u32));
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
 }
 
 fn number(value: Option<&serde_json::Value>) -> String {
@@ -299,4 +316,19 @@ fn set_source_policy(options: &mut ServeOptions, refuse_public: bool) -> Result<
     }
     options.refuse_public = Some(refuse_public);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escaped_name;
+
+    #[test]
+    fn device_names_cannot_write_control_sequences() {
+        assert_eq!(escaped_name("laptop"), "laptop");
+        assert_eq!(
+            escaped_name("evil\u{1b}[31mred\n"),
+            "evil\\u{1b}[31mred\\u{a}"
+        );
+        assert!(!escaped_name("a\u{7f}b").contains('\u{7f}'));
+    }
 }

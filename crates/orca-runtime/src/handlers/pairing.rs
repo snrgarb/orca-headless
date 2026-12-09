@@ -23,12 +23,15 @@ use crate::websocket::e2ee::E2eeKeypair;
 
 /// Shortest device token accepted by `pairing.exchangeTicket`.
 ///
-/// The stock CLI generates 24 random bytes as 48 hex characters; 16 characters
-/// is 64 bits of hex (or 96 bits of base64url), which is the floor for a
+/// The stock CLI generates 24 random bytes as 48 hex characters. 32 characters
+/// is at least 128 bits of base64url (or 128 bits of hex), the floor for a
 /// credential that is about to live in a config file indefinitely.
-const MIN_TOKEN_CHARS: usize = 16;
+const MIN_TOKEN_CHARS: usize = 32;
 /// Longest pairing ticket lifetime accepted from a caller.
 const MAX_TICKET_TTL_SECONDS: u64 = 60 * 60;
+/// Longest stored device name, in characters, after control characters are
+/// stripped.
+const MAX_DEVICE_NAME_CHARS: usize = 64;
 
 /// Register every pairing method.
 pub fn register(registry: &mut Registry, context: &HandlerContext) {
@@ -56,7 +59,7 @@ pub fn register(registry: &mut Registry, context: &HandlerContext) {
         Visibility::LocalOnly,
         move |_call, _params| {
             let list = list.clone();
-            async move { list_devices(list) }
+            async move { list_devices(list).await }
         },
     );
     let revoke = context.clone();
@@ -65,7 +68,7 @@ pub fn register(registry: &mut Registry, context: &HandlerContext) {
         Visibility::LocalOnly,
         move |_call, params| {
             let revoke = revoke.clone();
-            async move { revoke_device(revoke, params) }
+            async move { revoke_device(revoke, params).await }
         },
     );
 }
@@ -130,15 +133,22 @@ async fn create_offer(context: HandlerContext, params: Option<Value>) -> Result<
             format!("could not load the host E2EE keypair: {error}"),
         )
     })?;
-    let registry = DeviceRegistry::new(&context.data_dir);
+    // The registry is file-backed (flock, fsync, rename), so it runs on the
+    // blocking pool rather than stalling a runtime worker.
+    let data_dir = context.data_dir.clone();
     if rotate {
-        registry
-            .clear_pending_tickets()
+        tokio::task::spawn_blocking(move || DeviceRegistry::new(&data_dir).clear_pending_tickets())
+            .await
+            .map_err(|error| state_error("clear pending pairing tickets", error))?
             .map_err(|error| state_error("clear pending pairing tickets", error))?;
     }
-    let ticket = registry
-        .issue_ticket(None, ttl_seconds)
-        .map_err(|error| state_error("issue a pairing ticket", error))?;
+    let data_dir = context.data_dir.clone();
+    let ticket = tokio::task::spawn_blocking(move || {
+        DeviceRegistry::new(&data_dir).issue_ticket(None, ttl_seconds)
+    })
+    .await
+    .map_err(|error| state_error("issue a pairing ticket", error))?
+    .map_err(|error| state_error("issue a pairing ticket", error))?;
     let offer = build_offer(
         &endpoint,
         ticket.token.as_str(),
@@ -179,30 +189,44 @@ async fn exchange_ticket(
             "deviceToken must be {MIN_TOKEN_CHARS} to {MAX_TOKEN_CHARS} characters"
         )));
     }
-    let name = match params.get("name").and_then(Value::as_str) {
-        Some(name) if name.len() > 128 => {
-            return Err(invalid_argument("name must be at most 128 characters"))
-        }
-        Some(name) if !name.is_empty() => Some(name.to_owned()),
-        _ => None,
-    };
-    let registry = DeviceRegistry::new(&context.data_dir);
-    match registry
-        .exchange_ticket_named(device_id, token, name)
-        .map_err(|error| state_error("exchange a pairing ticket", error))?
-    {
+    // A device name is attacker-chosen and later printed by `devices list`, so
+    // strip control characters (including ANSI and newlines) before storing it,
+    // and cap its length.
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .map(sanitize_device_name)
+        .filter(|name| !name.is_empty());
+    let data_dir = context.data_dir.clone();
+    let device_id = device_id.to_owned();
+    let token = token.to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        DeviceRegistry::new(&data_dir).exchange_ticket_named(&device_id, &token, name)
+    })
+    .await
+    .map_err(|error| state_error("exchange a pairing ticket", error))?
+    .map_err(|error| state_error("exchange a pairing ticket", error))?;
+    match outcome {
         Ok((device_id, _name)) => Ok(json!({ "deviceId": device_id, "exchanged": true })),
-        // Refusals look like an unknown credential rather than describing the
-        // internal ticket state: the caller already proved it holds the ticket.
+        // Every refusal looks like an unknown credential rather than describing
+        // the internal ticket state: the caller already proved it holds the
+        // ticket, and "that token is already registered" must not be an oracle
+        // for another device's credential.
         Err(ExchangeError::UnknownDevice)
         | Err(ExchangeError::Expired)
-        | Err(ExchangeError::AlreadyConsumed) => Err(unauthorized(
+        | Err(ExchangeError::AlreadyConsumed)
+        | Err(ExchangeError::TokenInUse) => Err(unauthorized(
             "this pairing ticket is no longer valid; show a new pairing code on the host",
         )),
-        Err(ExchangeError::TokenInUse) => {
-            Err(invalid_argument("that device token is already registered"))
-        }
     }
+}
+
+/// Keep a display name safe to print: drop control characters and cap length.
+fn sanitize_device_name(name: &str) -> String {
+    name.chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_DEVICE_NAME_CHARS)
+        .collect()
 }
 
 async fn register_device_key(
@@ -233,21 +257,27 @@ async fn register_device_key(
             .ok_or_else(|| invalid_argument("pairing.registerDeviceKey needs a deviceId"))?
             .to_owned(),
     };
-    let registry = DeviceRegistry::new(&context.data_dir);
-    let stored = registry
-        .set_public_key(&device_id, public_key_b64)
-        .map_err(|error| state_error("register a device public key", error))?;
+    let data_dir = context.data_dir.clone();
+    let key = public_key_b64.to_owned();
+    let target = device_id.clone();
+    let stored = tokio::task::spawn_blocking(move || {
+        DeviceRegistry::new(&data_dir).set_public_key(&target, &key)
+    })
+    .await
+    .map_err(|error| state_error("register a device public key", error))?
+    .map_err(|error| state_error("register a device public key", error))?;
     if !stored {
         return Err(unauthorized("no such device, or it has been revoked"));
     }
     Ok(json!({ "deviceId": device_id, "registered": true }))
 }
 
-fn list_devices(context: HandlerContext) -> Result<Value, RpcError> {
+async fn list_devices(context: HandlerContext) -> Result<Value, RpcError> {
     let now = crate::time::now_millis();
-    let registry = DeviceRegistry::new(&context.data_dir);
-    let devices = registry
-        .list()
+    let data_dir = context.data_dir.clone();
+    let devices = tokio::task::spawn_blocking(move || DeviceRegistry::new(&data_dir).list())
+        .await
+        .map_err(|error| state_error("read the device registry", error))?
         .map_err(|error| state_error("read the device registry", error))?
         .into_iter()
         .map(|device| {
@@ -268,16 +298,19 @@ fn list_devices(context: HandlerContext) -> Result<Value, RpcError> {
     Ok(json!({ "devices": devices }))
 }
 
-fn revoke_device(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+async fn revoke_device(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
     let device_id = params
         .as_ref()
         .and_then(|params| params.get("deviceId"))
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_argument("orcaRs.devices.revoke needs a deviceId"))?;
-    let registry = DeviceRegistry::new(&context.data_dir);
-    let revoked = registry
-        .revoke(device_id)
-        .map_err(|error| state_error("revoke a device", error))?;
+    let data_dir = context.data_dir.clone();
+    let target = device_id.to_owned();
+    let revoked =
+        tokio::task::spawn_blocking(move || DeviceRegistry::new(&data_dir).revoke(&target))
+            .await
+            .map_err(|error| state_error("revoke a device", error))?
+            .map_err(|error| state_error("revoke a device", error))?;
     Ok(json!({ "deviceId": device_id, "revoked": revoked }))
 }
 
@@ -441,7 +474,7 @@ mod tests {
         let error = registry
             .call(
                 "pairing.exchangeTicket",
-                Some(json!({ "deviceToken": "lasting-token-0001" })),
+                Some(json!({ "deviceToken": "lasting-token-0001-abcdefghijklmnop" })),
             )
             .expect("registered")
             .await
@@ -461,14 +494,14 @@ mod tests {
             .call_from(
                 &CallContext::remote(ticket.device_id.clone()),
                 "pairing.exchangeTicket",
-                Some(json!({ "deviceToken": "lasting-token-0001", "name": "laptop" })),
+                Some(json!({ "deviceToken": "lasting-token-0001-abcdefghijklmnop", "name": "laptop" })),
             )
             .expect("registered")
             .await
             .expect("the exchange");
         assert_eq!(result["deviceId"], ticket.device_id);
         assert_eq!(
-            tickets.verify_token("lasting-token-0001"),
+            tickets.verify_token("lasting-token-0001-abcdefghijklmnop"),
             Some(ticket.device_id.clone())
         );
         assert_eq!(tickets.verify_token(ticket.token.as_str()), None);
@@ -476,12 +509,117 @@ mod tests {
             .call_from(
                 &CallContext::remote(ticket.device_id),
                 "pairing.exchangeTicket",
-                Some(json!({ "deviceToken": "lasting-token-0002" })),
+                Some(json!({ "deviceToken": "lasting-token-0002-abcdefghijklmnop" })),
             )
             .expect("registered")
             .await
             .expect_err("a consumed ticket is refused");
         assert_eq!(second.code, codes::UNAUTHORIZED);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exchange_refusals_share_the_unauthorized_error_and_require_a_long_token(
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let context = context(dir.path());
+        let registry = registry(&context);
+        let tickets = DeviceRegistry::new(dir.path());
+
+        // Another device already holds this token.
+        let other = tickets.issue_ticket(None, 600)?;
+        let in_use = "another-device-token-0123456789abcdef";
+        tickets
+            .exchange_ticket(&other.device_id, in_use)?
+            .expect("seed the in-use token");
+
+        let ticket = tickets.issue_ticket(None, 600)?;
+        let error = registry
+            .call_from(
+                &CallContext::remote(ticket.device_id.clone()),
+                "pairing.exchangeTicket",
+                Some(json!({ "deviceToken": in_use })),
+            )
+            .expect("registered")
+            .await
+            .expect_err("a token in use is refused");
+        assert_eq!(
+            error.code,
+            codes::UNAUTHORIZED,
+            "an in-use token must look like every other exchange refusal"
+        );
+
+        // 31 characters is below the floor; 32 is accepted by the length check.
+        let short = "a".repeat(31);
+        let error = registry
+            .call_from(
+                &CallContext::remote(ticket.device_id),
+                "pairing.exchangeTicket",
+                Some(json!({ "deviceToken": short })),
+            )
+            .expect("registered")
+            .await
+            .expect_err("a short token is refused");
+        assert_eq!(error.code, codes::INVALID_ARGUMENT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exchange_strips_control_characters_and_caps_the_device_name() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let context = context(dir.path());
+        let registry = registry(&context);
+        let tickets = DeviceRegistry::new(dir.path());
+
+        let ticket = tickets.issue_ticket(None, 600)?;
+        registry
+            .call_from(
+                &CallContext::remote(ticket.device_id.clone()),
+                "pairing.exchangeTicket",
+                Some(json!({
+                    "deviceToken": "lasting-token-name-test-0123456789",
+                    "name": "evil\u{1b}[31mred\nname\u{7f}",
+                })),
+            )
+            .expect("registered")
+            .await
+            .expect("the exchange");
+        let listed = tickets.list()?;
+        let name = listed[0].name.as_deref().expect("a stored name");
+        assert!(
+            !name.chars().any(char::is_control),
+            "control characters must be stripped: {name:?}"
+        );
+        assert_eq!(name, "evil[31mredname");
+
+        // A long name is truncated to the cap.
+        let ticket = tickets.issue_ticket(None, 600)?;
+        registry
+            .call_from(
+                &CallContext::remote(ticket.device_id),
+                "pairing.exchangeTicket",
+                Some(json!({
+                    "deviceToken": "lasting-token-name-test-9876543210",
+                    "name": "a".repeat(200),
+                })),
+            )
+            .expect("registered")
+            .await
+            .expect("the exchange");
+        let listed = tickets.list()?;
+        let stored = listed
+            .iter()
+            .find(|device| {
+                device
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.chars().count() == 64)
+            })
+            .expect("the long name is capped at 64 characters");
+        assert_eq!(
+            stored.name.as_deref().map(str::chars).map(Iterator::count),
+            Some(64)
+        );
         Ok(())
     }
 
