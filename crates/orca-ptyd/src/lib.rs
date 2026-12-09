@@ -16,7 +16,8 @@
 //! with the runtime. For deployments where systemd's `KillMode` would tear
 //! down the runtime's cgroup, [`ConnectOptions::systemd_scope`] launches it
 //! through `systemd-run --user --scope` instead. That launch path is **off by
-//! default** and is not exercised by the test suite; OR-10 wires the unit.
+//! default**; when it fails, the plain spawn is used instead. OR-10 wires the
+//! unit.
 //!
 //! # Security
 //!
