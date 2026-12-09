@@ -86,6 +86,7 @@ fn the_orcad_probe_counts_only_this_users_processes() -> Result<()> {
         .arg(&script)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
         .context("run the bench_client unit checks")?;
     if !output.status.success() {
@@ -363,6 +364,7 @@ fn the_client_opens_one_connection_per_request() -> Result<()> {
         .env_clear()
         .env("HOME", home.display().to_string())
         .env("PATH", "/usr/bin:/bin")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
         .context("run the bench client against the stub")?;
     if !output.status.success() {

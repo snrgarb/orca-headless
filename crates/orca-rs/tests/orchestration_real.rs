@@ -1455,6 +1455,36 @@ fn tc09q_a_report_from_the_handle_alone_is_refused_without_the_terminal_row() ->
     .map_err(|error| anyhow::anyhow!("send failed: {error}"))?;
     assert_eq!(sent["lifecycle"]["action"], "rejected", "{sent}");
     assert_eq!(sent["lifecycle"]["code"], "sender_not_assignee", "{sent}");
+
+    // An empty, whitespace-only or explicitly null sender pane key is no proof
+    // either, even with the assignee's public handle. Each must fail closed
+    // rather than fall back to `from`.
+    for (label, pane) in [
+        ("empty", json!("")),
+        ("whitespace-only", json!("   ")),
+        ("null", Value::Null),
+    ] {
+        let refused = raw(
+            &harness,
+            "orchestration.send",
+            json!({
+                "from": handle,
+                "type": "worker_done",
+                "payload": {"taskId": task, "dispatchId": dispatch, "outcome": "succeeded"},
+                "senderPaneKey": pane,
+            }),
+            contract(),
+        )?
+        .map_err(|error| anyhow::anyhow!("{label} send failed: {error}"))?;
+        assert_eq!(
+            refused["lifecycle"]["action"], "rejected",
+            "{label}: {refused}"
+        );
+        assert_eq!(
+            refused["lifecycle"]["code"], "sender_not_assignee",
+            "{label}: {refused}"
+        );
+    }
     Ok(())
 }
 

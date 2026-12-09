@@ -497,7 +497,6 @@ fn read_marker(path: &Path) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
-/// True when the marker records that this command created that directory.
 /// True when the marker both recorded that this command created `directory`
 /// and recorded the same directory this invocation derived.
 fn marker_created(marker: Option<&Value>, key: &str, dir_key: &str, directory: &Path) -> bool {
@@ -619,6 +618,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

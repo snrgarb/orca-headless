@@ -10,6 +10,7 @@ use std::time::Duration;
 use orca_proto::{codes, RpcError};
 use orca_store::orchestration::{self, DispatchRow, MessageRow, RunRow};
 use serde_json::{json, Map, Value};
+use subtle::ConstantTimeEq;
 
 use crate::handlers::{new_id, open_store, params, terminal};
 use crate::registry::HandlerContext;
@@ -602,12 +603,15 @@ fn is_uuid(text: &str) -> bool {
 
 /// Stock's `PQS`: two pane keys name the same pane when they are equal or when
 /// both carry the same stable leaf id under different tab prefixes.
+///
+/// Comparisons are constant-time: a pane key is the secret half of the report
+/// binding, so a mismatch must not leak how many leading bytes were right.
 fn pane_keys_match(expected: &str, sender: &str) -> bool {
-    if expected == sender {
+    if bool::from(expected.as_bytes().ct_eq(sender.as_bytes())) {
         return true;
     }
     match (pane_leaf(expected), pane_leaf(sender)) {
-        (Some(expected), Some(sender)) => expected == sender,
+        (Some(expected), Some(sender)) => bool::from(expected.as_bytes().ct_eq(sender.as_bytes())),
         _ => false,
     }
 }
@@ -681,24 +685,27 @@ fn check_report(
     // handle is public in `worker-list`, so a lookup based on it would let
     // anyone forge a report, and the assignee terminal row may be gone by the
     // time a late report arrives.
-    let assignee_pane = dispatch.assignee_pane_key.as_deref();
-    let sender_pane = report.sender_pane.filter(|pane| !pane.is_empty());
-    let bound = match assignee_pane {
-        Some(pane) => sender_pane.is_some_and(|sender| pane_keys_match(pane, sender)),
-        None => false,
+    //
+    // A Dispatch created before migration 0007 has no stored pane key at all.
+    // That is not a mismatched sender: no report can prove it, so say so and
+    // point the coordinator at the way out instead of blaming the reporter.
+    let Some(assignee_pane) = dispatch.assignee_pane_key.as_deref() else {
+        return Ok(ReportCheck::Rejected(rejected(
+            "sender_not_assignee",
+            format!(
+                "dispatch {} predates pane-key binding; settle or stop it from the coordinator",
+                dispatch.id
+            ),
+        )));
     };
-    if !bound {
+    let sender_pane = report.sender_pane.filter(|pane| !pane.is_empty());
+    if !sender_pane.is_some_and(|sender| pane_keys_match(assignee_pane, sender)) {
         // Never echo the assignee's pane key: it is the secret half of the
         // binding, and the reason travels back to the caller.
         let reason = format!(
-            "dispatch {} expected handle {}{}; received handle {}, pane {}",
+            "dispatch {} expected handle {} with a matching sender pane key; received handle {}, pane {}",
             dispatch.id,
             dispatch.assignee_handle.as_deref().unwrap_or("<unknown>"),
-            if assignee_pane.is_some() {
-                " with a matching sender pane key"
-            } else {
-                ""
-            },
             report.from,
             if sender_pane.is_some() {
                 "<mismatched>"

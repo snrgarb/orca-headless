@@ -116,16 +116,22 @@ DATA_DIR=$(realpath -m -- "$HOME/.config/orca-rs")
 CONFIG_FILE="$DATA_DIR/config.toml"
 STOCK_DIR=$(realpath -m -- "$HOME/.config/orca")
 
-# Refuse a directory that resolves elsewhere (a symlink at the final component
-# or in a parent): writing through it would land files outside the prefix the
-# owner named, which is exactly how a stock install gets clobbered.
+# Refuse a redirect that could land this script's files in the stock Orca
+# folder. A symlink at the final component is always refused, because writing
+# through it lands a file outside the prefix the owner named. A symlinked
+# ancestor is allowed for dotfile managers (`~/.config/systemd` -> a symlink)
+# only when the fully resolved path stays outside ~/.config/orca.
 require_unredirected_dir() {
-    local label=$1 dir=$2 resolved lexical
-    resolved=$(realpath -m -- "$dir")
-    lexical=$(realpath -m -s -- "$dir")
-    if [[ $resolved != "$lexical" ]]; then
-        die "$label $dir resolves to $resolved through a symlink; refusing to install there"
+    local label=$1 dir=$2 resolved
+    if [[ -L $dir ]]; then
+        die "$label $dir is a symlink; refusing to install there"
     fi
+    resolved=$(realpath -m -- "$dir")
+    case "$resolved/" in
+        "$STOCK_DIR"/*)
+            die "$label $dir resolves to $resolved inside the stock Orca folder; refusing to install there"
+            ;;
+    esac
 }
 require_unredirected_dir "--prefix/bin" "$BIN_DIR"
 require_unredirected_dir "--unit-dir" "$UNIT_DIR_ARG"

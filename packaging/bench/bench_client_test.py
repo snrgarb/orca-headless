@@ -91,6 +91,12 @@ class OrcadProbeTest(unittest.TestCase):
             "no readable ~/.config/orca/orca-runtime.json: gone",
         )
 
+    def test_process_uid_reads_the_real_proc_stat(self):
+        # The real /proc: this process's directory is owned by this uid.
+        self.assertEqual(bench_client.process_uid(os.getpid()), os.getuid())
+        # A pid no kernel can allocate has no /proc entry to match.
+        self.assertIsNone(bench_client.process_uid(99_999_999))
+
     def test_a_result_file_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "out.json")

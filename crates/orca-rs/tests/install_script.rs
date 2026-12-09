@@ -351,6 +351,42 @@ fn installing_into_a_symlinked_unit_directory_is_refused() -> Result<()> {
 }
 
 #[test]
+fn installing_through_a_symlinked_ancestor_outside_the_stock_folder_is_allowed() -> Result<()> {
+    let fixture = Fixture::new()?;
+    // A dotfile-manager layout: ~/.config/systemd is a link into a checkout.
+    let dotfiles = fixture.home.path().join("dotfiles/systemd");
+    std::fs::create_dir_all(dotfiles.join("user"))?;
+    std::fs::create_dir_all(fixture.home.path().join(".config"))?;
+    std::os::unix::fs::symlink(&dotfiles, fixture.home.path().join(".config/systemd"))?;
+    let unit_dir = fixture.home.path().join(".config/systemd/user");
+    let output = fixture.run_paths(&fixture.prefix, &unit_dir, &["--dry-run"])?;
+    let stdout = success(&output)?;
+    assert!(
+        stdout.contains("would render"),
+        "a symlinked ancestor outside the stock folder must be allowed: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn installing_through_a_symlinked_ancestor_into_the_stock_folder_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let stock = fixture.home.path().join(".config/orca/systemd");
+    std::fs::create_dir_all(stock.join("user"))?;
+    // The final component is a real directory; only the ancestor is a link.
+    std::os::unix::fs::symlink(&stock, fixture.home.path().join("units-link"))?;
+    let unit_dir = fixture.home.path().join("units-link/user");
+    let output = fixture.run_paths(&fixture.prefix, &unit_dir, &["--dry-run"])?;
+    assert!(
+        !output.status.success(),
+        "an ancestor that resolves into the stock folder is refused"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("stock Orca"), "{stderr}");
+    Ok(())
+}
+
+#[test]
 fn uninstall_does_not_delete_through_a_symlink() -> Result<()> {
     let fixture = Fixture::new()?;
     success(&fixture.run(&[])?)?;
