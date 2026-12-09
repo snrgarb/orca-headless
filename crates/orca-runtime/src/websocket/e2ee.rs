@@ -794,35 +794,62 @@ impl std::fmt::Debug for Credential {
     }
 }
 
-/// Parse the sealed `e2ee_auth` JSON. Extra fields (`clientCapabilities`) are
+/// The sealed `e2ee_auth` JSON. Extra fields (`clientCapabilities`) are
 /// ignored: advertising `pairing.e2ee-v2-token-capabilities.v1` is OR-09's call.
-pub fn parse_auth(value: &Value) -> Result<AuthRequest, String> {
-    if value.get("type").and_then(Value::as_str) != Some("e2ee_auth") {
+///
+/// The bytes are parsed straight into this struct (never a `serde_json::Value`)
+/// so the token is held in a [`Zeroizing`] string from the moment it is decoded:
+/// a `Value` would keep an un-wiped copy alive until it dropped.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAuth {
+    #[serde(rename = "type")]
+    kind: String,
+    v: u64,
+    transcript_hash_b64: String,
+    #[serde(default, deserialize_with = "deserialize_optional_token")]
+    device_token: Option<Zeroizing<String>>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    device_proof_b64: Option<String>,
+}
+
+/// Wrap a JSON string in [`Zeroizing`] so the sealed auth token is wiped on drop.
+/// (`Zeroizing` only implements `Deserialize` with the `zeroize/serde` feature,
+/// which this crate does not enable.)
+fn deserialize_optional_token<'de, D>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.map(Zeroizing::new))
+}
+
+/// Parse the sealed `e2ee_auth` JSON bytes.
+pub fn parse_auth_bytes(bytes: &[u8]) -> Result<AuthRequest, String> {
+    let raw: RawAuth =
+        serde_json::from_slice(bytes).map_err(|_| "e2ee_auth is not valid JSON".to_string())?;
+    if raw.kind != "e2ee_auth" {
         return Err("expected e2ee_auth".into());
     }
-    if value.get("v").and_then(Value::as_u64) != Some(u64::from(VERSION)) {
+    if raw.v != u64::from(VERSION) {
         return Err("expected E2EE v2 auth".into());
     }
-    let transcript_hash_b64 = value
-        .get("transcriptHashB64")
-        .and_then(Value::as_str)
-        .ok_or("e2ee_auth is missing transcriptHashB64")?;
-    let transcript_hash: [u8; 32] = canonical_32(transcript_hash_b64)
+    let transcript_hash: [u8; 32] = canonical_32(&raw.transcript_hash_b64)
         .ok_or("transcriptHashB64 is not a 32-byte base64 hash")?;
 
-    let credential = match value.get("deviceToken").and_then(Value::as_str) {
-        Some(token) => Credential::Token(Zeroizing::new(token.to_owned())),
+    let credential = match raw.device_token {
+        Some(token) => Credential::Token(token),
         None => {
-            let device_id = value
-                .get("deviceId")
-                .and_then(Value::as_str)
-                .ok_or("e2ee_auth has neither deviceToken nor deviceId")?
-                .to_owned();
-            let proof_b64 = value
-                .get("deviceProofB64")
-                .and_then(Value::as_str)
+            let device_id = raw
+                .device_id
+                .ok_or("e2ee_auth has neither deviceToken nor deviceId")?;
+            let proof_b64 = raw
+                .device_proof_b64
                 .ok_or("e2ee_auth is missing deviceProofB64")?;
-            let signature = decode_canonical_base64(proof_b64)
+            let signature = decode_canonical_base64(&proof_b64)
                 .ok_or("deviceProofB64 is not canonical base64")?;
             Credential::Proof {
                 device_id,

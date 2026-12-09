@@ -60,7 +60,7 @@ fn shared_with_limit(
         policy,
         handshake_timeout: Duration::from_secs(5),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
-        max_message_bytes: 1024 * 1024,
+        write_timeout: WRITE_TIMEOUT,
         max_connections: DEFAULT_MAX_CONNECTIONS,
     })
 }
@@ -79,7 +79,7 @@ fn shared_with_cap(auth: Arc<dyn DeviceAuth>, max_connections: usize) -> Arc<Sha
         policy: SourcePolicy::default(),
         handshake_timeout: Duration::from_secs(5),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
-        max_message_bytes: 1024 * 1024,
+        write_timeout: WRITE_TIMEOUT,
         max_connections,
     })
 }
@@ -98,7 +98,26 @@ fn shared_with_idle(auth: Arc<dyn DeviceAuth>, idle_timeout: Duration) -> Arc<Sh
         policy: SourcePolicy::default(),
         handshake_timeout: Duration::from_secs(5),
         idle_timeout,
-        max_message_bytes: 1024 * 1024,
+        write_timeout: WRITE_TIMEOUT,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+    })
+}
+
+/// Shared state with a short write timeout, for the never-reading-peer test.
+fn shared_with_write_timeout(auth: Arc<dyn DeviceAuth>, write_timeout: Duration) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: registry(),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        write_timeout,
         max_connections: DEFAULT_MAX_CONNECTIONS,
     })
 }
@@ -735,5 +754,152 @@ async fn an_idle_authenticated_session_is_closed_after_the_timeout() {
         matches!(message, Message::Close(_)),
         "an idle session must be closed, got {message:?}"
     );
+    task.abort();
+}
+
+/// Serve like [`serve`], but hand back the main permit pool so a test can see
+/// when a session releases its slot.
+async fn serve_with_permits(
+    shared: Arc<Shared>,
+    permits: Arc<Semaphore>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let task = tokio::spawn(async move {
+        let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let shared = Arc::clone(&shared);
+            let permits = Arc::clone(&permits);
+            let refused = Arc::clone(&refused);
+            tokio::spawn(async move {
+                serve_connection(
+                    stream,
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    shared,
+                    &permits,
+                    &refused,
+                )
+                .await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// Send requests as fast as the socket accepts them and never read a reply.
+async fn flood_requests(mut client: TestClient) {
+    for counter in (client.outbound..).take(200_000) {
+        let request = json!({"id": format!("flood-{counter}"), "method": "status.get"});
+        let Some(frame) = e2ee::seal_frame(
+            &client.keys.mobile_to_desktop,
+            &client.keys.session_id,
+            DIRECTION_MOBILE_TO_DESKTOP,
+            KIND_TEXT,
+            counter,
+            request.to_string().as_bytes(),
+        ) else {
+            return;
+        };
+        if client
+            .socket
+            .send(Message::Text(STANDARD.encode(frame)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// The blocking regression: a peer that floods requests and never reads fills
+/// the server's send queue. The send times out, the socket is dropped without a
+/// graceful close, and the permit returns so a new client can connect.
+#[tokio::test]
+async fn a_peer_that_never_reads_releases_its_permit() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let shared = shared_with_write_timeout(auth, Duration::from_millis(200));
+    let permits = Arc::new(Semaphore::new(1));
+    let (addr, task) = serve_with_permits(shared, Arc::clone(&permits)).await;
+
+    let (client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "the authenticated session holds the only permit"
+    );
+
+    let flood = tokio::spawn(flood_requests(client));
+
+    // The server must time out the blocked send and release the permit well
+    // inside this deadline; the old unbounded close held it for 30 s+.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while permits.available_permits() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the server never released the permit of a peer that stopped reading"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The freed permit is usable again: a fresh client completes the handshake.
+    let (_second, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("a new client must connect after the flooded session is dropped");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    flood.abort();
+    task.abort();
+}
+
+/// A request at the wire cap must still dispatch after auth: the upgrade-time
+/// limit is smaller than the old 4 MiB but still fits a maximum-size message.
+#[tokio::test]
+async fn a_full_size_sealed_request_still_fits_the_upgrade_cap() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // `max_request_bytes` is 1 MiB. Sealing and base64 add ~82 bytes plus a
+    // third, so this payload lands just under the ~1.06 MiB upgrade-time cap.
+    let request = json!({
+        "id": "full-size",
+        "method": "status.get",
+        "params": {"pad": "x".repeat(800_000)},
+    });
+    assert!(request.to_string().len() < 1024 * 1024);
+    let counter = client.outbound;
+    let frame = e2ee::seal_frame(
+        &client.keys.mobile_to_desktop,
+        &client.keys.session_id,
+        DIRECTION_MOBILE_TO_DESKTOP,
+        KIND_TEXT,
+        counter,
+        request.to_string().as_bytes(),
+    )
+    .expect("seal");
+    client.outbound += 1;
+    let wire = STANDARD.encode(frame);
+    assert!(
+        wire.len() <= PRE_AUTH_WIRE_MAX_BYTES,
+        "the fixture must fit under the upgrade cap: {} > {}",
+        wire.len(),
+        PRE_AUTH_WIRE_MAX_BYTES
+    );
+    client
+        .socket
+        .send(Message::Text(wire))
+        .await
+        .expect("send a maximum-size request");
+
+    assert_eq!(client.read_reply().await["ok"], true);
     task.abort();
 }

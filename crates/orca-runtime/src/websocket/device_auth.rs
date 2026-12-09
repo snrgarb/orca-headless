@@ -6,6 +6,7 @@
 //! the trait implementation to the registry when OR-09 lands.
 
 use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -16,6 +17,13 @@ use super::e2ee::{decode_canonical_base64, verify_device_proof};
 
 /// The file OR-09's registry will ultimately own.
 pub const DEVICES_FILE_NAME: &str = "orca-devices.json";
+/// Largest `orca-devices.json` this runtime will read.
+///
+/// The file is tiny (one record per paired device); anything larger is either
+/// corrupt or an attempt to make authentication allocate. Reads are capped at
+/// this size plus one byte so an oversized file is detected and refused instead
+/// of being slurped into memory.
+pub const DEVICES_FILE_MAX_BYTES: u64 = 1024 * 1024;
 
 /// What the transport needs from a device registry.
 pub trait DeviceAuth: Send + Sync {
@@ -36,7 +44,7 @@ struct DevicesFile {
     devices: Vec<DeviceRecord>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeviceRecord {
     device_id: String,
@@ -98,11 +106,40 @@ impl FileDeviceAuth {
 
     /// Read the device records now.
     fn records(&self) -> Vec<DeviceRecord> {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<DevicesFile>(&raw).ok())
+        let raw = Zeroizing::new(match self.read_file() {
+            Some(raw) => raw,
+            None => return Vec::new(),
+        });
+        serde_json::from_slice::<DevicesFile>(&raw)
             .map(|file| file.devices)
             .unwrap_or_default()
+    }
+
+    /// Read `orca-devices.json` only when it is a bounded, regular file.
+    ///
+    /// A symlink or a FIFO (or any other special file) is refused before it is
+    /// opened: opening a FIFO for reading blocks until a writer appears, which
+    /// would pin a blocking thread forever. The size check before the open stops
+    /// a huge file from being read; the `take` bound stops a file that grows
+    /// between the check and the read from being slurped. Every failure returns
+    /// `None`, which the caller treats as "no devices" (fail closed).
+    fn read_file(&self) -> Option<Vec<u8>> {
+        let metadata = std::fs::symlink_metadata(&self.path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return None;
+        }
+        if metadata.len() > DEVICES_FILE_MAX_BYTES {
+            return None;
+        }
+        let file = std::fs::File::open(&self.path).ok()?;
+        let mut raw = Vec::new();
+        file.take(DEVICES_FILE_MAX_BYTES + 1)
+            .read_to_end(&mut raw)
+            .ok()?;
+        if raw.len() as u64 > DEVICES_FILE_MAX_BYTES {
+            return None;
+        }
+        Some(raw)
     }
 }
 
@@ -281,6 +318,44 @@ mod tests {
 
         std::fs::write(dir.path().join(DEVICES_FILE_NAME), b"not json")?;
         assert!(!auth.verify_token("anything"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_oversized_devices_file_denies_everything() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A parseable file that names a valid token, padded past the read cap:
+        // only the size cap can refuse it, and it must refuse everything.
+        let mut body = devices_json("tok-abc");
+        body.resize(DEVICES_FILE_MAX_BYTES as usize + 1, b' ');
+        std::fs::write(dir.path().join(DEVICES_FILE_NAME), &body)?;
+        let auth = FileDeviceAuth::new(dir.path());
+        assert!(
+            !auth.verify_token("tok-abc"),
+            "an oversized file must fail closed, not authenticate"
+        );
+        assert!(!auth.verify_token("anything"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_fifo_devices_file_denies_promptly() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(DEVICES_FILE_NAME);
+        let status = std::process::Command::new("mkfifo").arg(&path).status()?;
+        assert!(status.success(), "mkfifo failed");
+
+        // Check on a separate thread: opening a FIFO for reading blocks until a
+        // writer appears, so a missing file-type check would hang this call.
+        let auth = FileDeviceAuth::new(dir.path());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(auth.verify_token("anything"));
+        });
+        let authenticated = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("a FIFO at the devices path must be refused without hanging");
+        assert!(!authenticated);
         Ok(())
     }
 
