@@ -54,11 +54,14 @@ fn require_daemon_or_skip(ptyd: &Path) -> Result<bool> {
 /// in this file in parallel and other worktrees run their own suites, so any
 /// `orca-rs-bench-` process on the machine is not necessarily ours.
 fn leftover_processes(marker: &Path) -> Result<Vec<String>> {
+    // Match on the private TMPDIR alone. Prefiltering by process name would
+    // miss a leaked process that carries the marker but was renamed, or that
+    // is not orca-rs/orca-ptyd at all (a fake agent, a shell).
+    let marker = marker.display().to_string();
     let pgrep = Command::new("pgrep")
-        .args(["-af", "orca-rs|orca-ptyd"])
+        .args(["-af", &marker])
         .output()
         .context("run pgrep")?;
-    let marker = marker.display().to_string();
     Ok(String::from_utf8_lossy(&pgrep.stdout)
         .lines()
         .filter(|line| line.contains(&marker))
