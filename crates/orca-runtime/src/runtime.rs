@@ -53,6 +53,13 @@ pub async fn serve(config: Config) -> Result<()> {
         capabilities: capabilities(),
     };
 
+    // Agent hooks bind loopback before the runtime is advertised, so a launch
+    // never exists without the listener its hooks report to.
+    let hooks = crate::agent_hooks::AgentHooks::start(data_dir.clone())
+        .await
+        .context("start the agent hook listener")?;
+    hooks.restore();
+
     let socket_path = data_dir.join(&config.server.socket_name);
     let listener = bind_socket(&socket_path)?;
     // Any exit from here on — error or signal — removes the socket and the
@@ -75,6 +82,7 @@ pub async fn serve(config: Config) -> Result<()> {
         capabilities: info.capabilities.clone(),
         data_dir: data_dir.clone(),
         workspaces_dir: config.workspaces_dir.clone(),
+        hooks: hooks.clone(),
     });
 
     let websocket = match &config.websocket {

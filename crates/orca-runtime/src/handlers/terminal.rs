@@ -17,6 +17,7 @@ use orca_proto::{codes, RpcError};
 use orca_ptyd::client::{Client, RpcError as PtyRpcError};
 use orca_ptyd::protocol::{EventFrame, ExitStatus};
 use orca_ptyd::{codec, CreateParams};
+use orca_store::agents::{self, AgentSessionRow, NewAgentSession};
 use orca_store::rusqlite::Connection;
 use orca_store::terminals::{self, NewTerminal, TerminalRow};
 use orca_store::worktrees::{self, WorktreeRow};
@@ -142,7 +143,10 @@ fn find_terminal(connection: &Connection, selector: &str) -> Result<TerminalRow,
 /// Resolve the worktree a terminal belongs to. `current`/`active` are only
 /// meaningful with a directory, which these wire params do not carry; the CLI
 /// resolves them before calling, and the stored active flag is the fallback.
-fn resolve_worktree(connection: &Connection, selector: &str) -> Result<WorktreeRow, RpcError> {
+pub(crate) fn resolve_worktree(
+    connection: &Connection,
+    selector: &str,
+) -> Result<WorktreeRow, RpcError> {
     if selector != "active" && selector != "current" {
         return selectors::worktree(connection, selector, None);
     }
@@ -310,34 +314,59 @@ impl CreateRequest {
     }
 }
 
+/// The terminal row and, when the command runs an agent, the session that
+/// makes its hooks and `tui-idle` status work.
+struct NewTerminalRows {
+    worktree: WorktreeRow,
+    handle: String,
+    pane_key: String,
+    agent_session: Option<AgentSessionRow>,
+    injected_env: BTreeMap<String, String>,
+    /// The command to type into the new shell, with per-launch hook flags added.
+    command: Option<String>,
+}
+
 async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
     let request = CreateRequest::parse(&params::object(params)?)?;
-    let (worktree, handle, pane_key) = insert_terminal_row(&context, &request)?;
+    let rows = insert_terminal_row(&context, &request)?;
     let daemon = connect_or_spawn(&context).await?;
-    let spawned = spawn_pty(&context, &daemon, &worktree, &handle, &pane_key, &request).await;
+    let spawned = spawn_pty(&context, &daemon, &rows, &request).await;
     let created = match spawned {
         Ok(created) => created,
         Err(error) => {
             // A failed spawn must not leave a handle behind that can never run.
             if let Ok(store) = open_store(&context) {
-                let _ = terminals::delete(store.connection(), &handle);
+                let _ = terminals::delete(store.connection(), &rows.handle);
+            }
+            if let Some(session) = &rows.agent_session {
+                context.hooks.unregister(&session.launch_token);
             }
             return Err(error);
         }
     };
-    let warning = match request.command {
-        Some(command) => write_initial_command(&daemon, &created.pty_id, &command).await,
+    let warning = match rows.command.as_deref() {
+        Some(command) => write_initial_command(&daemon, &created.pty_id, command).await,
         None => None,
     };
-    Ok(created_response(&handle, &created, request.title, warning))
+    Ok(created_response(
+        &rows.handle,
+        &created,
+        request.title,
+        warning,
+    ))
 }
 
-/// Insert the durable row before anything is spawned, so a handle exists even
+/// Insert the durable rows before anything is spawned, so a handle exists even
 /// while the PTY is starting.
+///
+/// A command whose first word is `claude`, `codex` or `opencode` is an agent
+/// terminal even without `agent.launch`: it gets a session row and the per-pane
+/// hook environment, so `agent.list`, `agent.read` and `terminal wait --for
+/// tui-idle` work for it too.
 fn insert_terminal_row(
     context: &HandlerContext,
     request: &CreateRequest,
-) -> Result<(WorktreeRow, String, String), RpcError> {
+) -> Result<NewTerminalRows, RpcError> {
     let store = open_store(context)?;
     let connection = store.connection();
     let worktree = resolve_worktree(connection, &request.worktree)?;
@@ -354,32 +383,96 @@ fn insert_terminal_row(
         },
     )
     .map_err(selectors::store_error)?;
-    Ok((worktree, handle, pane_key))
+
+    let agent = request
+        .command
+        .as_deref()
+        .and_then(crate::agent_launch::agent_from_command);
+    let Some(kind) = agent else {
+        return Ok(NewTerminalRows {
+            worktree,
+            handle,
+            pane_key,
+            agent_session: None,
+            injected_env: BTreeMap::new(),
+            command: request.command.clone(),
+        });
+    };
+    let session_id = new_id(ids::agent_session_id())?;
+    let token = new_id(ids::hook_token())?;
+    let launch_context = crate::agent_launch::LaunchContext {
+        data_dir: &context.data_dir,
+        session_id: &session_id,
+        token: &token,
+        pane_key: &pane_key,
+        terminal_handle: &handle,
+        worktree_id: &worktree.id,
+        port: context.hooks.port(),
+        model: None,
+        effort: None,
+    };
+    // The same per-launch hook wiring an `agent.launch` gets: claude a
+    // `--settings` file, opencode the plugin content config. A real claude
+    // typed into a terminal otherwise never reports, and `wait --for tui-idle`
+    // would run to its timeout.
+    let pane = crate::agent_launch::prepare_pane(kind, &launch_context).map_err(|error| {
+        RpcError::new(
+            codes::INTERNAL_ERROR,
+            format!("could not prepare the {} hooks: {error}", kind.id()),
+        )
+    })?;
+    let command = request
+        .command
+        .as_deref()
+        .map(|command| crate::agent_launch::inject_flags(command, &pane.argv_extra));
+    let session = agents::insert(
+        connection,
+        &NewAgentSession {
+            id: &session_id,
+            terminal_handle: &handle,
+            worktree_id: &worktree.id,
+            agent: kind.id(),
+            name: None,
+            status: "starting",
+            launch_token: &token,
+            operation_id: None,
+            created_at: now(),
+        },
+    )
+    .map_err(selectors::store_error)?;
+    context.hooks.register(&token, &session.id, &pane_key);
+    Ok(NewTerminalRows {
+        worktree,
+        handle,
+        pane_key,
+        agent_session: Some(session),
+        injected_env: pane.env,
+        command,
+    })
 }
 
 /// Ask the daemon for the PTY, then record its id and pid on the row.
 async fn spawn_pty(
     context: &HandlerContext,
     daemon: &Client,
-    worktree: &WorktreeRow,
-    handle: &str,
-    pane_key: &str,
+    rows: &NewTerminalRows,
     request: &CreateRequest,
 ) -> Result<orca_ptyd::CreateResult, RpcError> {
     let created = daemon
         .create(create_params(
             context,
-            worktree,
-            handle,
-            pane_key,
+            &rows.worktree,
+            &rows.handle,
+            &rows.pane_key,
             &request.env,
+            &rows.injected_env,
         ))
         .await
         .map_err(pty_error)?;
     let store = open_store(context)?;
     terminals::set_pty(
         store.connection(),
-        handle,
+        &rows.handle,
         &created.pty_id,
         created.pid,
         now(),
@@ -427,16 +520,75 @@ fn create_params(
     handle: &str,
     pane_key: &str,
     caller_env: &BTreeMap<String, String>,
+    injected: &BTreeMap<String, String>,
 ) -> CreateParams {
     let shell = std::env::var("SHELL")
         .ok()
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| "/bin/sh".to_owned());
-    let mut params = CreateParams::new(vec![shell]);
+    shell_params(
+        context,
+        worktree,
+        handle,
+        pane_key,
+        caller_env,
+        injected,
+        vec![shell],
+    )
+}
+
+/// A PTY in a worktree with the identity environment every terminal gets.
+fn shell_params(
+    context: &HandlerContext,
+    worktree: &WorktreeRow,
+    handle: &str,
+    pane_key: &str,
+    caller_env: &BTreeMap<String, String>,
+    injected: &BTreeMap<String, String>,
+    argv: Vec<String>,
+) -> CreateParams {
+    let mut params = CreateParams::new(argv);
     params.cwd = Some(worktree.path.clone());
     params.env_clear = true;
-    params.env = terminal_env(context, worktree, handle, pane_key, caller_env);
+    params.env = terminal_env(context, worktree, handle, pane_key, caller_env, injected);
     params
+}
+
+/// Spawn a PTY whose foreground process is an agent, not a login shell.
+///
+/// The caller has already inserted the terminal and agent-session rows, so a
+/// hook that arrives during startup finds its session. The identity variables
+/// and the inherited allowlist are the same as for any terminal, plus the
+/// caller's hook environment; no inherited `ORCA_*` leaks in.
+pub(crate) async fn spawn_agent_pty(
+    context: &HandlerContext,
+    worktree: &WorktreeRow,
+    handle: &str,
+    pane_key: &str,
+    argv: Vec<String>,
+    injected: &BTreeMap<String, String>,
+) -> Result<orca_ptyd::CreateResult, RpcError> {
+    let daemon = connect_or_spawn(context).await?;
+    let params = shell_params(
+        context,
+        worktree,
+        handle,
+        pane_key,
+        &BTreeMap::new(),
+        injected,
+        argv,
+    );
+    let created = daemon.create(params).await.map_err(pty_error)?;
+    let store = open_store(context)?;
+    terminals::set_pty(
+        store.connection(),
+        handle,
+        &created.pty_id,
+        created.pid,
+        now(),
+    )
+    .map_err(selectors::store_error)?;
+    Ok(created)
 }
 
 /// The explicit environment of a new terminal.
@@ -452,6 +604,7 @@ fn terminal_env(
     handle: &str,
     pane_key: &str,
     caller_env: &BTreeMap<String, String>,
+    injected: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut env = inherited_env(&context.data_dir);
     env.extend(
@@ -470,6 +623,13 @@ fn terminal_env(
     env.insert(
         "ORCA_USER_DATA_PATH".to_owned(),
         context.data_dir.display().to_string(),
+    );
+    // Hook wiring for an agent terminal is injected last, so it cannot be
+    // overwritten by the allowlist or a caller variable.
+    env.extend(
+        injected
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
     );
     env
 }
@@ -520,9 +680,18 @@ fn inherited_env(data_dir: &std::path::Path) -> BTreeMap<String, String> {
 
 /// Whether an inherited path points at the runtime's own data folder or at the
 /// stock Orca config: a terminal must never be handed those.
+///
+/// The stock check matches the `.config`/`orca` *components*, so `orca-rs` and
+/// any other sibling is not caught by a substring test.
 fn points_at_orca_data(value: &std::ffi::OsStr, data_dir: &std::path::Path) -> bool {
     let path = std::path::Path::new(value);
-    path.starts_with(data_dir) || path.to_string_lossy().contains("/.config/orca")
+    if path.starts_with(data_dir) {
+        return true;
+    }
+    let components: Vec<_> = path.components().collect();
+    components
+        .windows(2)
+        .any(|pair| pair[0].as_os_str() == ".config" && pair[1].as_os_str() == "orca")
 }
 
 // ---------------------------------------------------------------------------
@@ -635,6 +804,10 @@ async fn show(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         let store = open_store(&context)?;
         find_terminal(store.connection(), &selector)?
     };
+    // `record_observation` forgets a PTY the daemon no longer knows, so the
+    // orphaned answer has to be taken from the row as it was observed. This is
+    // also what `terminal list` reports for the same row.
+    let had_pty = row.pty_id.is_some();
     let observation = match connect(&context).await {
         Ok(daemon) => observe(&daemon, &row).await?,
         // No daemon: the PTY is gone, so the row is orphaned rather than a
@@ -670,7 +843,7 @@ async fn show(context: HandlerContext, params: Option<Value>) -> Result<Value, R
             "tabId": row.handle,
             "ptyId": row.pty_id,
             "pid": row.child_pid,
-            "orphaned": row.pty_id.is_some() && matches!(observation, Observation::Missing),
+            "orphaned": had_pty && matches!(observation, Observation::Missing),
             "connected": connected,
             "writable": connected,
             "status": observation.status(),
@@ -780,13 +953,27 @@ fn read_page(
         Some(cursor) if !screen => cursor_page(&spans, oldest, latest, cursor, limit),
         _ => tail_page(bytes, &spans, latest, limit),
     };
+    // A stream read never decodes a half-written codepoint: the cursor already
+    // holds before it, so cutting the bytes here keeps the replacement
+    // character out of the page and lets the next read deliver it whole.
+    let decodable = if screen {
+        bytes.len()
+    } else {
+        complete_utf8_len(bytes)
+    };
     let lines = page
         .lines
         .iter()
         .map(|line| {
             let length = line.span.end - line.span.start;
             let start = line.span.start + line.skip.min(length);
-            sanitize(&String::from_utf8_lossy(&bytes[start..line.span.end]))
+            let end = line.span.end.min(decodable);
+            let slice = if start <= end {
+                &bytes[start..end]
+            } else {
+                &[]
+            };
+            sanitize(&String::from_utf8_lossy(slice))
         })
         .collect::<Vec<_>>();
     ReadPage {
@@ -1007,7 +1194,7 @@ fn sanitize(text: &str) -> String {
 }
 
 fn preview(bytes: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(bytes);
+    let text = String::from_utf8_lossy(&bytes[..complete_utf8_len(bytes)]);
     let line = text
         .lines()
         .rev()
@@ -1054,13 +1241,18 @@ async fn send(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         return Ok(refused(&row.handle, "the terminal has exited"));
     };
     match daemon.write(pty_id, &payload).await {
-        Ok(()) => Ok(json!({
-            "send": {
-                "accepted": true,
-                "handle": row.handle,
-                "bytesWritten": bytes_written,
-            }
-        })),
+        Ok(()) => {
+            // A stale `idle` must not satisfy a `tui-idle` wait that starts right
+            // after this input: the agent has not reacted yet.
+            mark_agent_working(&context, &row.handle);
+            Ok(json!({
+                "send": {
+                    "accepted": true,
+                    "handle": row.handle,
+                    "bytesWritten": bytes_written,
+                }
+            }))
+        }
         Err(error) if pty_is_missing(&error) || is_pty_exited(&error) => {
             Ok(refused(&row.handle, "the terminal has exited"))
         }
@@ -1084,28 +1276,52 @@ fn refused(handle: &str, reason: &str) -> Value {
     })
 }
 
+/// Mark the agent hosted by a terminal as working after new input, so an idle
+/// status observed before the input cannot satisfy the next `tui-idle` wait.
+fn mark_agent_working(context: &HandlerContext, handle: &str) {
+    let Ok(store) = open_store(context) else {
+        return;
+    };
+    let connection = store.connection();
+    let Ok(Some(session)) = agents::find_by_terminal(connection, handle) else {
+        return;
+    };
+    let _ = agents::set_status(connection, &session.id, "working", now());
+}
+
+/// Drop a closed terminal's hook token. The listener is shared, so this is the
+/// part of "close the listener for a session" that applies to this runtime.
+fn release_agent_token(context: &HandlerContext, handle: &str) {
+    let Ok(store) = open_store(context) else {
+        return;
+    };
+    let connection = store.connection();
+    if let Ok(Some(session)) = agents::find_by_terminal(connection, handle) {
+        context.hooks.unregister(&session.launch_token);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // wait
 // ---------------------------------------------------------------------------
 
 enum WaitOutcome {
     Exited(Option<i32>),
+    Idle,
     TimedOut,
 }
+
+/// Output quiescence used by `tui-idle` when the caller does not choose one.
+const DEFAULT_QUIESCENCE: Duration = Duration::from_millis(1500);
+/// How often `tui-idle` re-checks status or output.
+const IDLE_POLL: Duration = Duration::from_millis(50);
 
 async fn wait(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
     let params = params::object(params)?;
     let selector = params::required_str(&params, "terminal")?;
     let condition = params::required_str(&params, "for")?;
     let timeout_ms = params::optional_u64(&params, "timeoutMs")?.unwrap_or(295_000);
-    if condition == "tui-idle" {
-        return Err(RpcError::new(
-            codes::INVALID_ARGUMENT,
-            "terminal wait --for tui-idle is not supported by this headless host yet; \
-             use --for exit",
-        ));
-    }
-    if condition != "exit" {
+    if condition != "exit" && condition != "tui-idle" {
         return Err(params::invalid("for", "must be \"exit\" or \"tui-idle\""));
     }
 
@@ -1114,10 +1330,27 @@ async fn wait(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         find_terminal(store.connection(), &selector)?
     };
     let timeout = Duration::from_millis(timeout_ms).min(MAX_WAIT);
+    if condition == "tui-idle" {
+        let quiescence = params::optional_u64(&params, "quiescenceMs")?
+            .map(|millis| Duration::from_millis(millis.max(50)))
+            .unwrap_or(DEFAULT_QUIESCENCE);
+        let outcome = wait_for_idle(&context, &row, timeout, quiescence).await?;
+        let satisfied = !matches!(outcome, WaitOutcome::TimedOut);
+        return Ok(json!({
+            "wait": {
+                "condition": condition,
+                "handle": row.handle,
+                "satisfied": satisfied,
+                "status": if satisfied { "idle" } else { "running" },
+                "exitCode": Value::Null,
+            }
+        }));
+    }
     let outcome = wait_for_exit(&context, &row, timeout).await?;
 
     let (satisfied, status, code) = match outcome {
         WaitOutcome::Exited(code) => (true, "exited", code),
+        WaitOutcome::Idle => (true, "idle", None),
         WaitOutcome::TimedOut => (false, "running", None),
     };
     if satisfied {
@@ -1191,6 +1424,98 @@ async fn wait_for_exit(
     }
 }
 
+/// How long an agent session gets to report its first hook before `tui-idle`
+/// stops waiting for hooks and uses output quiescence instead.
+const AGENT_HOOK_GRACE: Duration = Duration::from_secs(5);
+
+/// Wait until a terminal is idle.
+///
+/// An agent terminal is idle when its hook-driven session status says so: a
+/// session that has started and is `idle`, `waiting` for a person, `done` or
+/// `exited` is not working. An agent that has reported no hook at all (codex
+/// has no per-launch hooks; a real claude only reports once its settings load)
+/// falls back to output quiescence after [`AGENT_HOOK_GRACE`], so `tui-idle`
+/// never hangs to its full timeout because wiring is missing. A non-agent
+/// terminal always uses quiescence: after at least some output, no new bytes
+/// for the configured window.
+async fn wait_for_idle(
+    context: &HandlerContext,
+    row: &TerminalRow,
+    timeout: Duration,
+    quiescence: Duration,
+) -> Result<WaitOutcome, RpcError> {
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout;
+    let session = {
+        let store = open_store(context)?;
+        orca_store::agents::find_by_terminal(store.connection(), &row.handle)
+            .map_err(selectors::store_error)?
+    };
+    let mut daemon = None;
+    let mut last_cursor = 0u64;
+    let mut last_change = tokio::time::Instant::now();
+    let mut saw_output = false;
+    loop {
+        if let Some(session) = &session {
+            let (status, has_events) = {
+                let store = open_store(context)?;
+                let connection = store.connection();
+                let status = orca_store::agents::find(connection, &session.id)
+                    .map_err(selectors::store_error)?
+                    .map(|row| row.status);
+                let has_events = orca_store::agents::has_events(connection, &session.id)
+                    .map_err(selectors::store_error)?;
+                (status, has_events)
+            };
+            if let Some("idle" | "waiting" | "done" | "exited") = status.as_deref() {
+                return Ok(WaitOutcome::Idle);
+            }
+            // Hooks that have arrived drive the status; do not guess from
+            // output once the agent is really reporting.
+            if has_events || started.elapsed() < AGENT_HOOK_GRACE {
+                if deadline <= tokio::time::Instant::now() {
+                    return Ok(WaitOutcome::TimedOut);
+                }
+                tokio::time::sleep(IDLE_POLL).await;
+                continue;
+            }
+        }
+
+        // Quiescence fallback. A missing PTY row means nothing can still print.
+        let Some(pty_id) = row.pty_id.as_deref() else {
+            return Ok(WaitOutcome::Idle);
+        };
+        if daemon.is_none() {
+            daemon = Some(match connect(context).await {
+                Ok(daemon) => daemon,
+                Err(_) => return Ok(WaitOutcome::TimedOut),
+            });
+        }
+        let Some(client) = daemon.as_ref() else {
+            return Ok(WaitOutcome::TimedOut);
+        };
+        match client.snapshot(pty_id).await {
+            Ok(snapshot) if snapshot.exited => return Ok(WaitOutcome::Idle),
+            Ok(snapshot) => {
+                if snapshot.cursor > last_cursor {
+                    last_cursor = snapshot.cursor;
+                    last_change = tokio::time::Instant::now();
+                    saw_output |= last_cursor > 0;
+                }
+            }
+            Err(error) if pty_is_missing(&error) => return Ok(WaitOutcome::Idle),
+            Err(error) => return Err(pty_error(error)),
+        }
+        if saw_output && last_change.elapsed() >= quiescence {
+            return Ok(WaitOutcome::Idle);
+        }
+        if deadline <= tokio::time::Instant::now() {
+            return Ok(WaitOutcome::TimedOut);
+        }
+        tokio::time::sleep(IDLE_POLL).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // close / stop / closeAll
 // ---------------------------------------------------------------------------
@@ -1232,6 +1557,7 @@ async fn close(context: HandlerContext, params: Option<Value>) -> Result<Value, 
     let killed = close_pty(&daemon, &row).await?;
     {
         let store = open_store(&context)?;
+        release_agent_token(&context, &row.handle);
         terminals::delete(store.connection(), &row.handle).map_err(selectors::store_error)?;
     }
     Ok(json!({
@@ -1259,9 +1585,13 @@ async fn stop(context: HandlerContext, params: Option<Value>) -> Result<Value, R
             continue;
         };
         match daemon.snapshot(pty_id).await {
-            Ok(snapshot) if snapshot.exited => continue,
+            Ok(snapshot) if snapshot.exited => {
+                release_agent_token(&context, &row.handle);
+                continue;
+            }
             Ok(_) => {}
             Err(error) if pty_is_missing(&error) => {
+                release_agent_token(&context, &row.handle);
                 forget_row(&context, &row.handle)?;
                 continue;
             }
@@ -1276,6 +1606,7 @@ async fn stop(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         let store = open_store(&context)?;
         terminals::set_exit(store.connection(), &row.handle, "exited", None, None, now())
             .map_err(selectors::store_error)?;
+        release_agent_token(&context, &row.handle);
     }
     Ok(json!({ "stopped": stopped }))
 }
@@ -1297,6 +1628,7 @@ async fn close_all(context: HandlerContext, params: Option<Value>) -> Result<Val
             stopped += 1;
         }
         let store = open_store(&context)?;
+        release_agent_token(&context, &row.handle);
         terminals::delete(store.connection(), &row.handle).map_err(selectors::store_error)?;
         closed += 1;
     }
@@ -1333,6 +1665,7 @@ pub(crate) async fn forget_worktree(context: &HandlerContext, worktree_id: &str)
     }
     if let Ok(store) = open_store(context) {
         for row in &rows {
+            release_agent_token(context, &row.handle);
             if let Err(error) = terminals::delete(store.connection(), &row.handle) {
                 tracing::warn!(handle = %row.handle, ?error, "could not forget a terminal");
             }
@@ -1640,5 +1973,62 @@ mod tests {
             data
         ));
         assert!(!points_at_orca_data(OsStr::new("/usr/share/X11"), data));
+        // A sibling directory is not the stock config folder.
+        assert!(!points_at_orca_data(
+            OsStr::new("/home/h/.config/orca-rs"),
+            data
+        ));
+        assert!(!points_at_orca_data(
+            OsStr::new("/home/h/.config/orca-rs/xdg"),
+            data
+        ));
+    }
+
+    #[test]
+    fn a_partial_codepoint_is_not_decoded_in_a_read() {
+        // A tail read must not turn the half-written euro sign into U+FFFD.
+        let page = read_page(b"hi \xe2", 4, None, 120, false);
+        assert_eq!(page.lines, vec!["hi "]);
+        assert_eq!(page.next, 3, "the cursor stays before the partial byte");
+
+        // The same for the preview shown by list/show.
+        assert_eq!(preview(b"hi \xe2").as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn caller_orca_variables_are_dropped_and_hook_env_wins() {
+        let context = HandlerContext {
+            runtime_id: "rt".into(),
+            machine_name: "host".into(),
+            app_version: "1.4.279".into(),
+            capabilities: Vec::new(),
+            data_dir: std::path::PathBuf::from("/tmp/orca-rs-env-test"),
+            workspaces_dir: std::path::PathBuf::from("/tmp/orca-rs-env-test/workspaces"),
+            hooks: crate::agent_hooks::AgentHooks::detached(),
+        };
+        let worktree = WorktreeRow {
+            id: "w1".into(),
+            repo_id: "r1".into(),
+            name: "w".into(),
+            display_name: None,
+            path: "/tmp/worktree".into(),
+            branch: "feat/t".into(),
+            identity_key: "k".into(),
+            parent_worktree_id: None,
+            active: false,
+        };
+        let mut caller = BTreeMap::new();
+        caller.insert("ORCA_PANE_KEY".to_owned(), "evil".to_owned());
+        caller.insert("ORCA_TERMINAL_HANDLE".to_owned(), "evil".to_owned());
+        caller.insert("PATH".to_owned(), "/usr/bin".to_owned());
+        let mut injected = BTreeMap::new();
+        injected.insert("ORCA_AGENT_HOOK_TOKEN".to_owned(), "tok".to_owned());
+
+        let env = terminal_env(&context, &worktree, "term_1", "pane-1", &caller, &injected);
+        assert_eq!(env["ORCA_PANE_KEY"], "pane-1");
+        assert_eq!(env["ORCA_TERMINAL_HANDLE"], "term_1");
+        assert_eq!(env["ORCA_AGENT_HOOK_TOKEN"], "tok");
+        assert_eq!(env["PATH"], "/usr/bin");
+        assert!(!env.values().any(|value| value == "evil"));
     }
 }

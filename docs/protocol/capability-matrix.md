@@ -303,13 +303,24 @@ what they promise, but a missing string cannot be detected from the CLI alone.
   `wsl.exe`. Anything else is an `invalid_argument` before any RPC.
 
 This build registers the whole `terminal.*` family and both
-`terminalDaemon.*` methods, yet advertises **no** optional capability string:
-`--shell` is refused before a request is sent by the missing
-`terminal.create-shell-selection.v1`; `terminal.send` answers
-`{send:{accepted:true,…}}` without a receipt, and the CLI synthesises its
-`old-host` receipt; split/focus stay `method_not_found`, with no
-`terminal.split-retry.v1`. A name only appears here once the corresponding
-behaviour is implemented and tested.
+`terminalDaemon.*` methods. It advertises exactly three optional strings, all
+for the Phase-1 agent family in terminal mode:
+
+- `agent.launch.v2` — `agent launch` works end to end.
+- `agent.launch.local-presentation.v1` — a launch is `background` (or the
+  caller's `focus`) on this host.
+- `agent.launch.replay-required.v1` — every CLI launch goes through
+  `agent.launchReplay` with an `operationId`; replaying the same id returns the
+  stored session and starts nothing.
+
+`agent.launch.prompt-carry.v1` and `agent.launch.surface.v1` stay absent: the
+CLI then refuses `--prompt`/`--surface` before sending anything. The terminal
+family still advertises **no** optional string: `--shell` is refused before a
+request is sent by the missing `terminal.create-shell-selection.v1`;
+`terminal.send` answers `{send:{accepted:true,…}}` without a receipt, and the
+CLI synthesises its `old-host` receipt; split/focus stay `method_not_found`,
+with no `terminal.split-retry.v1`. A name only appears here once the
+corresponding behaviour is implemented and tested.
 
 The CLI bundle knows 124 dotted `.vN` strings; orcad declares 430. The CLI set is
 a strict subset, so the 306 server-only names never appear in a CLI gate. See
@@ -326,11 +337,11 @@ files are `<family>/<method>.request.json` and `.response.json`.
 
 | Method | CLI command | `params` | result (top level) | extra envelope fields |
 |---|---|---|---|---|
-| `agent.launch` | `agent launch --agent claude --json` | `{"agent": "claude", "launchSource": "cli", "presentation": "background", "target": {"kind": "existing", "worktree": "id:w1"}}` | `{}` | — |
-| `agent.launchReplay` | `agent launch --agent claude --retry-launch 1704067200000-0123456789abcdef0123456789abcdef --json` | `{"agent": "claude", "launchSource": "cli", "operationId": "<operationId>", "presentation": "background", "target": {"kind": "existing", "worktree": "id:w1"}}` | `{}` | — |
-| `agent.list` | `agent list --json` | `{}` | `{agents: []}` | — |
-| `agent.read` | `agent read a1 --json` | `{"id": "a1"}` | `{turns: []}` | — |
-| `agent.show` | `agent show a1 --json` | `{"id": "a1"}` | `{agent: {}}` | — |
+| `agent.launch` | `agent launch --agent claude --json` | `{"agent": "claude", "launchSource": "cli", "presentation": "background", "target": {"kind": "existing", "worktree": "id:w1"}}` | `{outcome: {kind: "terminal", handle}, receipt: {detail}, worktreeId, agentSessionId}` | — |
+| `agent.launchReplay` | `agent launch --agent claude --retry-launch 1704067200000-0123456789abcdef0123456789abcdef --json` | same as `agent.launch`, plus `operationId`; the id is required | same as `agent.launch`, plus `operationId` | — |
+| `agent.list` | `agent list --json` | `{}` or `{worktreeId?, state?}` | `{agents: [{orcaSessionId, kind, agent, state, worktreeId, workspace, paneKey, title, lastAssistantMessage, updatedAt}], truncated, hostScope}` | — |
+| `agent.read` | `agent read a1 --json` | `{"id": "a1", "limit"?: int}` | `{orcaSessionId, kind: "terminal", agent, source, entries: [{kind, role, text}], limited, state}` | — |
+| `agent.show` | `agent show a1 --json` | `{"id": "a1"}` | `{orcaSessionId, kind, agent, places: [{…}]}` | — |
 | `agentSession.rename` | `chat rename --session s1 --name n --json` | `{"name": "n", "sessionId": "s1"}` | `{applied: bool, name: string}` | — |
 | `orchestration.approvalAnswer` | `orchestration deny --dispatch d1 --prompt p1 --reason r --json` | `{"decision": "deny", "dispatch": "d1", "prompt": "p1", "reason": "r"}` | `{}` | compatibilityInvocationId,orchestrationContractVersion,orchestrationRequestId |
 | `orchestration.ask` | `orchestration ask --question q --json` | `{"compatibilityCliCommand": "orca-ide", "question": "q", "wait": false}` | `{}` | compatibilityInvocationId,orchestrationContractVersion,orchestrationRequestId |
@@ -391,7 +402,7 @@ files are `<family>/<method>.request.json` and `.response.json`.
 | `terminal.show` | `terminal show --terminal t1 --json` | `{"terminal": "t1"}` | `{terminal: {handle: string}}` | — |
 | `terminal.split` | `terminal split --terminal t1 --json` | `{"terminal": "t1"}` | `{terminal: {handle: string}}` | — |
 | `terminal.stop` | `terminal stop --worktree w1 --json` | `{"worktree": "w1"}` | `{stopped: int}` | — |
-| `terminal.wait` | `terminal wait --terminal t1 --for exit --timeout-ms 1000 --json` | `{"for": "exit", "terminal": "t1", "timeoutMs": 1000}` | `{wait: {condition: string, exitCode: int, handle: string, satisfied: bool, status: string}}` | — |
+| `terminal.wait` | `terminal wait --terminal t1 --for exit --timeout-ms 1000 --json` | `{"for": "exit"\|"tui-idle", "terminal": "t1", "timeoutMs": 1000, "quiescenceMs"?: int}` | `{wait: {condition: string, exitCode: int\|null, handle: string, satisfied: bool, status: string}}` | — |
 | `terminalDaemon.restartSevered` | `terminal-daemon restart --yes --json` | `{}` | `{}` | — |
 | `terminalDaemon.severedStatus` | `terminal-daemon status --json` | `—` | `{severed: null}` | — |
 | `worktree.activate` | `worktree activate --worktree w1 --json` | `{"navigation": "host", "worktree": "w1"}` | `{worktree: {branch: string, hostId: string, id: string, name: string, path: string, repoId: string}}` | — |
@@ -462,13 +473,27 @@ stub.
 | `create.shell`/`focus`/`presentation`/`keepOpen`/`rendererBacked`/`activate` | accepted and ignored | Headless hosts have no panes, focus or presentation; the handle is the terminal. |
 | `terminal.split`, `terminal.focus` | `method_not_found` | There are no panes to split or focus to move, and faking them would leave the CLI waiting on a UI that does not exist. |
 | `terminal.send` receipt | `{send:{accepted:true,handle,bytesWritten}}`, no `prompt` | `terminal.prompt-delivery.v1` is not advertised; the CLI prints its own `old-host` warning and never retries a send on our word. |
-| `terminal.wait --for tui-idle` | `invalid_argument` naming the mode as unsupported | Idle detection needs the TUI renderer, which headless does not have. `--for exit` is fully supported and streams keepalives while it waits. |
+| `terminal.wait --for tui-idle` | agent terminals wait on hook status; others on output quiescence | See the OR-06 departures below. `--for exit` is unchanged and still streams keepalives. |
 | `terminal.read` cursors | the PTY's **byte** offset | The daemon's scrollback is a byte ring; deriving cursors from lines would repeat or skip bytes when the ring truncates. `oldestCursor`/`latestCursor` bound the retained range and `truncated` says the cursor fell off it. |
 | `terminal.read --screen` | `source: "screen-unavailable"`, returns the stream tail | There is no terminal emulator, so a screen read is impossible; the result says so rather than pretending a screen was captured. |
 | `ORCA_WORKSPACE_ID` | set to the worktree id | This model has repos and worktrees, not the desktop's workspaces; a CLI run inside the terminal resolves `current`/`active` from `ORCA_WORKTREE_ID` and the cwd. `ORCA_USER_DATA_PATH` always names this runtime's data dir, never the live one. |
 | `terminal.stop` | kills each terminal's shell and marks the row `exited`, keeping scrollback | Stop means stop the process, not forget the terminal; `closeAll` deletes the records. A foreground grandchild can outlive the killed shell until its job ends. |
 | `terminalDaemon.severedStatus` | `severed` only when `/proc/<pid>/exe` ends in `(deleted)`; `daemon` verdict `live`/`exited` | This is the actual severed condition on Linux; a daemon that cannot be read is reported as exited, not guessed. |
 | `terminalDaemon.restartSevered` | ends every PTY through the daemon's `shutdown`; only the pid that was shown may be ended | A stale request naming another pid answers `{reason:"replaced"}` and never kills the live daemon. `{reason:"not-severed"}` when the files are intact. |
+
+### OR-06 departures (agent family, terminal mode)
+
+| Area | This runtime | Why, and what the CLI sees |
+|---|---|---|
+| `agent.launch` surface | terminal only; a `surface` parameter is `incompatible_runtime` | `agent.launch.surface.v1` is not advertised, so the stock CLI refuses `--surface` itself. A raw caller gets the same clear answer instead of a chat session that does not exist (D4). |
+| Launch prompt | written to the PTY best effort; no `prompt` receipt | `agent.launch.prompt-carry.v1` is not advertised, so the CLI refuses `--prompt` before sending. Nothing claims the agent consumed it. |
+| Hook transport | loopback HTTP on `127.0.0.1:0`, `POST /hook/<agent>` | The stock hook scripts already speak this form; requests carry `X-Orca-Agent-Hook-Token` and are compared in constant time. A token names exactly one session, so one agent cannot change another's status. |
+| Hook configuration | per launch, under the runtime data dir | Claude gets `--settings <file>`; codex gets `CODEX_HOME` with `hooks.json` and `[hooks.state.*]` trust; opencode gets `OPENCODE_CONFIG_DIR` with a plugin. `~/.claude`, `~/.codex`, `~/.config/opencode` and `~/.config/orca` are never written. |
+| Status | `starting`, `working`, `waiting`, `idle`, `done`, `exited` | Derived only from hooks. `agent list --state` accepts the CLI's `working`/`blocked`/`waiting`/`done` vocabulary and filters on the stored string. |
+| `terminal wait --for tui-idle` | agent terminal: satisfied when hooks report `idle`, `waiting`, `done` or `exited`; otherwise output quiescence | A plain shell has no hooks, so it is idle after output and then no new bytes for `quiescenceMs` (default 1500 ms). `{"_keepalive":true}` lines and `--timeout-ms` behave as for `--for exit`, and a timeout answers `satisfied:false`. |
+| `terminal create --command {claude,codex,opencode}` | also creates an agent session and injects per-pane hook environment | This is what makes `terminal create --command <agent>` → `wait --for tui-idle` work, including for an agent that was already on `PATH`. The launch path (`agent launch`) additionally installs the per-launch settings. |
+| Restart | sessions reattach from SQLite; tokens re-register and endpoint files point at the new port | A running agent that sources its endpoint file on each hook keeps reporting without being restarted. Its PTY is the same child, because `orca-ptyd` outlives the runtime. |
+| `agent.read` source | `hooks`, from recorded events; capped at `limit` (≤100) | The transcript path a hook reports is stored but not parsed; reading files outside the session's own dirs is not done. |
 
 ### Other 1.4.279 behaviour worth knowing
 

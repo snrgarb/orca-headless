@@ -383,6 +383,7 @@ mod tests {
             capabilities: vec!["pairing.ticket-exchange.v1".into()],
             data_dir: dir.to_path_buf(),
             workspaces_dir: dir.join("workspaces"),
+            hooks: crate::agent_hooks::AgentHooks::detached(),
         }
     }
 

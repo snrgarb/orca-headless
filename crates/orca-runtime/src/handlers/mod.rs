@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::registry::{HandlerContext, Registry};
 
+pub mod agent;
 pub mod git;
 pub mod pairing;
 pub mod params;

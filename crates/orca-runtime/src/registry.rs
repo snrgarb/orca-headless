@@ -77,6 +77,8 @@ pub struct HandlerContext {
     pub data_dir: std::path::PathBuf,
     /// Where `worktree.create` puts new checkouts.
     pub workspaces_dir: std::path::PathBuf,
+    /// The loopback listener agent hooks report to.
+    pub hooks: std::sync::Arc<crate::agent_hooks::AgentHooks>,
 }
 
 /// Method name → handler.
@@ -103,6 +105,7 @@ impl Registry {
         handlers::worktree::register(&mut registry, context);
         handlers::terminal::register(&mut registry, context);
         handlers::pairing::register(&mut registry, context);
+        handlers::agent::register(&mut registry, context);
         registry
     }
 
@@ -180,6 +183,7 @@ mod tests {
             capabilities: Vec::new(),
             data_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data"),
             workspaces_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data/workspaces"),
+            hooks: crate::agent_hooks::AgentHooks::detached(),
         }
     }
 

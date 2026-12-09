@@ -349,6 +349,7 @@ mod tests {
             app_version: info.app_version.clone(),
             capabilities: info.capabilities.clone(),
             workspaces_dir: data_dir.join("workspaces"),
+            hooks: crate::agent_hooks::AgentHooks::detached(),
             data_dir,
         })
     }

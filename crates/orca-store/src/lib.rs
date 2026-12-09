@@ -14,6 +14,7 @@ use rusqlite::Connection;
 // should name the same `rusqlite` version without adding it themselves.
 pub use rusqlite;
 
+pub mod agents;
 pub mod repos;
 pub mod terminals;
 pub mod worktrees;
@@ -96,6 +97,44 @@ pub const MIGRATIONS: &[Migration] = &[
 
               CREATE INDEX terminals_worktree ON terminals(worktree_id);",
     },
+    Migration {
+        version: 4,
+        name: "0004_agent_sessions",
+        sql: "CREATE TABLE agent_sessions (
+                  id                      TEXT PRIMARY KEY,
+                  terminal_handle         TEXT NOT NULL UNIQUE
+                                          REFERENCES terminals(handle) ON DELETE CASCADE,
+                  worktree_id             TEXT NOT NULL
+                                          REFERENCES worktrees(id) ON DELETE CASCADE,
+                  agent                   TEXT NOT NULL,
+                  kind                    TEXT NOT NULL DEFAULT 'terminal',
+                  name                    TEXT,
+                  status                  TEXT NOT NULL,
+                  launch_token            TEXT NOT NULL UNIQUE,
+                  provider_session_id     TEXT,
+                  transcript_path         TEXT,
+                  operation_id            TEXT UNIQUE,
+                  last_assistant_message  TEXT,
+                  created_at              INTEGER NOT NULL,
+                  updated_at              INTEGER NOT NULL
+              ) STRICT;
+
+              CREATE INDEX agent_sessions_worktree ON agent_sessions(worktree_id);
+              CREATE INDEX agent_sessions_status ON agent_sessions(status);
+
+              CREATE TABLE agent_events (
+                  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                  session_id TEXT NOT NULL
+                             REFERENCES agent_sessions(id) ON DELETE CASCADE,
+                  event      TEXT NOT NULL,
+                  role       TEXT,
+                  text       TEXT,
+                  payload    TEXT NOT NULL,
+                  created_at INTEGER NOT NULL
+              ) STRICT;
+
+              CREATE INDEX agent_events_session ON agent_events(session_id, id);",
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -174,15 +213,22 @@ mod tests {
     fn open_applies_the_initial_migration_once() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let store = Store::open_in(dir.path())?;
-        assert_eq!(store.schema_version()?, 3);
+        assert_eq!(store.schema_version()?, 4);
         assert!(store.path().is_file());
 
         // A second open is a no-op, not a re-run.
         drop(store);
         let reopened = Store::open_in(dir.path())?;
-        assert_eq!(reopened.schema_version()?, 3);
+        assert_eq!(reopened.schema_version()?, 4);
 
-        for table in ["runtime_meta", "repos", "worktrees", "terminals"] {
+        for table in [
+            "runtime_meta",
+            "repos",
+            "worktrees",
+            "terminals",
+            "agent_sessions",
+            "agent_events",
+        ] {
             let name: String = reopened.connection().query_row(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
                 [table],
@@ -213,7 +259,7 @@ mod tests {
             .collect();
         for handle in handles {
             let version = handle.join().expect("thread joined").expect("open store");
-            assert_eq!(version.expect("schema version"), 3);
+            assert_eq!(version.expect("schema version"), 4);
         }
     }
 }

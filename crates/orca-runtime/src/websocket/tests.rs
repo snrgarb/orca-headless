@@ -41,6 +41,7 @@ fn registry() -> Registry {
         app_version: orca_proto::APP_VERSION.into(),
         capabilities: Vec::new(),
         workspaces_dir: data_dir.join("workspaces"),
+        hooks: crate::agent_hooks::AgentHooks::detached(),
         data_dir,
     })
 }
@@ -71,6 +72,7 @@ fn shared_with_data_and_reauth(
             capabilities: Vec::new(),
             workspaces_dir: data_dir.join("workspaces"),
             data_dir,
+            hooks: crate::agent_hooks::AgentHooks::detached(),
         }),
         server: ServerConfig {
             keepalive_interval: Duration::from_secs(3600),
@@ -240,6 +242,7 @@ fn slow_registry(
         capabilities: Vec::new(),
         workspaces_dir: data_dir.join("workspaces"),
         data_dir,
+        hooks: crate::agent_hooks::AgentHooks::detached(),
     });
     let started = Arc::new(tokio::sync::Notify::new());
     let started_in_handler = Arc::clone(&started);
