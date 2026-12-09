@@ -25,6 +25,13 @@ import time
 
 MIB = 1024 * 1024
 FAKE_AGENTS = 10
+# The one latency definition both columns use: the Orca unix protocol is one
+# request per connection, so a call is connect -> send -> read the reply, the
+# same sequence the stock CLI pays per invocation.
+LATENCY_DEFINITION = (
+    "one connection per request: connect, send one frame, read the reply, "
+    "close (the same for orca-rs and orcad)"
+)
 
 FAKE_AGENT = """#!/bin/sh
 # A fake Phase-1 agent for the benchmark: it holds a terminal open and never
@@ -38,21 +45,20 @@ while :; do sleep 30; done
 
 
 class RuntimeClient:
-    """One NDJSON connection to a runtime's unix socket."""
+    """One NDJSON request per unix-socket connection.
+
+    The Orca unix protocol is one request per connection (the stock CLI opens
+    the socket, sends one frame and reads the reply), so this client does the
+    same: every call connects, sends, reads one reply and closes. Both the
+    orca-rs and the orcad columns are therefore timed the same way, from
+    connect() through the reply, which is what the CLI pays per invocation.
+    """
 
     def __init__(self, endpoint, token, timeout=30.0):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(timeout)
-        self.sock.connect(endpoint)
-        self.reader = self.sock.makefile("rb")
+        self.endpoint = endpoint
         self.token = token
+        self.timeout = timeout
         self.next_id = 0
-
-    def close(self):
-        try:
-            self.reader.close()
-        finally:
-            self.sock.close()
 
     def call(self, method, params=None):
         self.next_id += 1
@@ -63,22 +69,36 @@ class RuntimeClient:
         }
         if params is not None:
             request["params"] = params
-        self.sock.sendall((json.dumps(request) + "\n").encode())
-        while True:
-            line = self.reader.readline()
-            if not line:
-                raise RuntimeError(f"{method}: runtime closed the connection")
-            reply = json.loads(line)
-            if reply.get("_keepalive") is not None:
-                continue
-            if reply.get("id") != request["id"]:
-                continue
-            if reply.get("ok") is True:
-                return reply.get("result")
-            error = reply.get("error") or {}
-            raise RuntimeError(
-                f"{method} failed ({error.get('code')}): {error.get('message')}"
-            )
+        payload = (json.dumps(request) + "\n").encode()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.endpoint)
+            sock.sendall(payload)
+            reader = sock.makefile("rb")
+            try:
+                while True:
+                    line = reader.readline()
+                    if not line:
+                        raise RuntimeError(
+                            f"{method}: runtime closed the connection"
+                        )
+                    reply = json.loads(line)
+                    if reply.get("_keepalive") is not None:
+                        continue
+                    if reply.get("id") != request["id"]:
+                        continue
+                    if reply.get("ok") is True:
+                        return reply.get("result")
+                    error = reply.get("error") or {}
+                    raise RuntimeError(
+                        f"{method} failed ({error.get('code')}): "
+                        f"{error.get('message')}"
+                    )
+            finally:
+                reader.close()
+        finally:
+            sock.close()
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +173,11 @@ def summarize(samples_ms):
 
 
 def timed_call(client, method, params=None):
+    """Milliseconds for one call, connect through reply.
+
+    `RuntimeClient.call` opens a new connection per request, so this measures
+    what the stock CLI pays per invocation, not a warm persistent connection.
+    """
     start = time.monotonic()
     client.call(method, params)
     return (time.monotonic() - start) * 1000.0
@@ -253,9 +278,7 @@ def measure_orca_rs(args, workdir):
         )
     except OSError:
         log.close()
-        shutil.rmtree(workdir, ignore_errors=True)
         raise
-    client = None
     ptyd_pid = None
     results = {}
     try:
@@ -353,8 +376,6 @@ def measure_orca_rs(args, workdir):
         }
         results["runtimeId"] = info.get("runtimeId")
     finally:
-        if client is not None:
-            client.close()
         if ptyd_pid:
             try:
                 os.kill(ptyd_pid, signal.SIGTERM)
@@ -368,7 +389,6 @@ def measure_orca_rs(args, workdir):
             process.wait()
         log.close()
         kill_marked_processes(workdir)
-        shutil.rmtree(workdir, ignore_errors=True)
     return results
 
 
@@ -394,19 +414,58 @@ def kill_marked_processes(workdir):
                 pass
 
 
+class Terminated(Exception):
+    """Raised by the SIGTERM/SIGHUP handler so cleanup still runs."""
+
+
+def _raise_terminated(signum, _frame):
+    raise Terminated(f"received {signal.Signals(signum).name}")
+
+
+def install_signal_handlers():
+    """Turn SIGTERM and SIGHUP into an exception, like Ctrl-C already is."""
+    signal.signal(signal.SIGTERM, _raise_terminated)
+    signal.signal(signal.SIGHUP, _raise_terminated)
+
+
+def cleanup_workdir(workdir):
+    """Kill anything left from this run and remove its temp folder."""
+    if not workdir:
+        return
+    kill_marked_processes(workdir)
+    for _ in range(10):
+        shutil.rmtree(workdir, ignore_errors=True)
+        if not os.path.exists(workdir):
+            return
+        time.sleep(0.05)
+    # A file written after the last sweep can still be there; make the tree
+    # writable and try once more, because a leftover temp dir is a bug.
+    for root, directories, files in os.walk(workdir):
+        for name in directories + files:
+            try:
+                os.chmod(os.path.join(root, name), 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # orcad comparison (opt-in, read-only)
 # ---------------------------------------------------------------------------
 
-ORCAD_MARKERS = (
-    "orcad-server.js",
-    "daemon-entry.js",
-    "--supervise",
-    "session-scanner",
+# Process role -> command-line marker. The marker is used only to classify a
+# process; the command line itself is never recorded, because orcad's carries
+# the pairing address and IPs.
+ORCAD_ROLES = (
+    ("orcad-server.js", "orcad-server"),
+    ("daemon-entry.js", "pty-daemon"),
+    ("--supervise", "supervisor"),
+    ("session-scanner", "session-scanner"),
 )
 
 
 def find_orcad_processes():
+    """Every orcad process's role and RSS. Command lines are redacted."""
     found = []
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():
@@ -416,8 +475,10 @@ def find_orcad_processes():
         if not args:
             continue
         line = " ".join(args)
-        if any(marker in line for marker in ORCAD_MARKERS):
-            found.append({"pid": pid, "cmd": line, "rssBytes": read_rss(pid)})
+        role = next((label for marker, label in ORCAD_ROLES if marker in line), None)
+        if role is None:
+            continue
+        found.append({"pid": pid, "role": role, "rssBytes": read_rss(pid)})
     return found
 
 
@@ -436,16 +497,12 @@ def orcad_status_latency(home, calls):
     if not endpoint:
         return None, "orca-runtime.json advertises no unix transport"
     samples = []
-    client = None
     try:
         client = RuntimeClient(endpoint, info["authToken"])
         for _ in range(calls):
             samples.append(timed_call(client, "status.get"))
     except (OSError, RuntimeError) as error:
         return None, f"could not query the live orcad socket read-only: {error}"
-    finally:
-        if client is not None:
-            client.close()
     return summarize(samples), None
 
 
@@ -453,7 +510,7 @@ def measure_orcad(calls):
     processes = find_orcad_processes()
     status, reason = orcad_status_latency(os.path.expanduser("~"), calls)
     return {
-        "source": "read-only: existing processes' /proc/<pid>/status and orcad's existing unix socket",
+        "source": "read-only: existing processes' /proc/<pid>/status and orcad's existing unix socket; process command lines are redacted (role only)",
         "processes": processes,
         "totalRssBytes": rss_sum([row["pid"] for row in processes]),
         "statusGet": status,
@@ -506,9 +563,11 @@ def markdown(report):
         f"| RSS with {FAKE_AGENTS} fake agents after {orca['agents']['durationSeconds']} s (MB) | {megabytes(orca['agents']['sumRssBytes'])} | not measured |",
         "",
         "Notes:",
+        f"- Latency is timed as {LATENCY_DEFINITION}.",
         "- orca-rs ran in a temp data folder with fake `claude`/`codex`/`opencode` binaries; no real agent or model was used.",
         "- Startup and the 10-agent RSS are orca-rs only: orcad's startup cannot be measured without restarting the live service.",
         "- The orcad column is opt-in and read-only: existing process RSS from `/proc/<pid>/status`, and `status.get` timed over orcad's existing unix socket with the token from `~/.config/orca/orca-runtime.json`.",
+        "- orcad processes are listed by role and RSS only; their command lines carry the pairing address, so they are redacted.",
     ]
     if orcad:
         if orcad.get("unavailableReason"):
@@ -535,33 +594,40 @@ def main():
     parser.add_argument("--json-out")
     parser.add_argument("--markdown-out")
     args = parser.parse_args()
+    install_signal_handlers()
 
-    workdir = tempfile.mkdtemp(prefix="orca-rs-bench-")
+    workdir = None
     started = time.monotonic()
-    orca = measure_orca_rs(args, workdir)
-    report = {
-        "date": datetime.date.today().isoformat(),
-        "host": socket.gethostname(),
-        "generatedAt": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "elapsedSeconds": round(time.monotonic() - started, 2),
-        "mode": {
-            "quick": args.quick,
-            "calls": args.calls,
-            "settleSeconds": args.settle,
-            "agentDurationSeconds": args.agent_duration,
-        },
-        "orcaRs": orca,
-        "orcad": measure_orcad(args.calls) if args.compare_orcad else None,
-    }
-
-    text = markdown(report)
-    if args.json_out:
-        with open(args.json_out, "w", encoding="utf-8") as handle:
-            json.dump(report, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-    if args.markdown_out:
-        with open(args.markdown_out, "w", encoding="utf-8") as handle:
-            handle.write(text)
+    try:
+        workdir = tempfile.mkdtemp(prefix="orca-rs-bench-")
+        orca = measure_orca_rs(args, workdir)
+        report = {
+            "date": datetime.date.today().isoformat(),
+            "host": socket.gethostname(),
+            "generatedAt": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "elapsedSeconds": round(time.monotonic() - started, 2),
+            "latencyDefinition": LATENCY_DEFINITION,
+            "mode": {
+                "quick": args.quick,
+                "calls": args.calls,
+                "settleSeconds": args.settle,
+                "agentDurationSeconds": args.agent_duration,
+            },
+            "orcaRs": orca,
+            "orcad": measure_orcad(args.calls) if args.compare_orcad else None,
+        }
+        text = markdown(report)
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as handle:
+                json.dump(report, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+        if args.markdown_out:
+            with open(args.markdown_out, "w", encoding="utf-8") as handle:
+                handle.write(text)
+    finally:
+        # Runs for a normal exit, an error, Ctrl-C, SIGTERM and SIGHUP, so an
+        # interrupted run never leaves a temp dir or a process behind.
+        cleanup_workdir(workdir)
     sys.stdout.write(text)
     return 0
 
@@ -571,3 +637,6 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
+    except Terminated as terminated:
+        sys.stderr.write(f"bench_client: {terminated}; cleaned up\n")
+        sys.exit(143)

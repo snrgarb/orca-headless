@@ -142,6 +142,7 @@ HOST=${HOST//[^A-Za-z0-9._-]/-}
 JSON_OUT="$OUT_DIR/$DATE-$HOST.json"
 MD_OUT="$OUT_DIR/$DATE-$HOST.md"
 [[ ! -e $JSON_OUT ]] || die "refusing to overwrite $JSON_OUT; move it first"
+[[ ! -e $MD_OUT ]] || die "refusing to overwrite $MD_OUT; move it first"
 
 args=(
     --binary "$BINARY"
@@ -159,6 +160,28 @@ if ((COMPARE)); then
     args+=(--compare-orcad)
 fi
 
-python3 "$SCRIPT_DIR/bench_client.py" "${args[@]}"
+# Run the client in the background so a SIGTERM, SIGHUP or Ctrl-C here stops
+# it too: it then removes its temp data folder and kills anything it started.
+CHILD=""
+cleanup() {
+    local status=$?
+    if [[ -n $CHILD ]]; then
+        kill -TERM "$CHILD" 2>/dev/null || true
+        wait "$CHILD" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+trap cleanup EXIT INT TERM HUP
+
+python3 "$SCRIPT_DIR/bench_client.py" "${args[@]}" &
+CHILD=$!
+if wait "$CHILD"; then
+    status=0
+else
+    status=$?
+fi
+CHILD=""
+trap - EXIT INT TERM HUP
+((status == 0)) || exit "$status"
 
 printf '\nwrote %s\n      %s\n' "$MD_OUT" "$JSON_OUT"

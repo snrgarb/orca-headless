@@ -122,16 +122,22 @@ Two things, and they cover different failures:
    daemon that was spawned some other way (for example before the config was
    set), and it matches the stock unit.
 
-Verify by hand (owner, on a real install):
+Verify by hand (owner, on a real install, after `cutover --enable`, so `orca`
+talks to orca-rs and not to the stock runtime):
 
 ```sh
 orca terminal create --title survives --json     # note the handle
 orca terminal send --terminal <handle> --text 'sleep 300; echo STILL-ALIVE' --enter
 systemctl --user restart orca-rs
 orca terminal read --terminal <handle> --json    # still attached, STILL-ALIVE later
-ps -o pid,cgroup -p "$(pgrep -f 'orca-ptyd --data-dir')"
+ps -o pid,cgroup -p "$(pgrep -f "orca-ptyd --data-dir $HOME/.config/orca-rs")"
 # cgroup shows .../run-*.scope, not .../orca-rs.service
 ```
+
+Without the cutover, prefix each `orca` call with
+`ORCA_USER_DATA_PATH="$HOME/.config/orca-rs"` instead. The `pgrep` pattern is
+anchored on this runtime's data directory: a bare `--data-dir` can match several
+daemons and then `ps -p` fails.
 
 ## Benchmark (TC-14)
 
@@ -142,21 +148,27 @@ packaging/bench/bench.sh --compare-orcad      # opt-in, read-only orcad column
 packaging/bench/bench.sh --duration 1200 --calls 500 --settle 15
 ```
 
-It refuses to overwrite an existing `<date>-<host>` result file; move it first
-or pick another `--out-dir`. It measures idle RSS of `orca-rs serve` +
-`orca-ptyd`, startup to a working
-`status.get`, `status.get` p50/p95, `terminal.read` p50/p95 over a 20k-line
-scrollback, and RSS with 10 fake agents held for `--duration` seconds. The raw
-unix-socket client is Python, not the Node CLI, so Node startup is not measured.
-Every run uses a temp data folder and is removed afterwards; the fake agents
-never touch a model.
+It refuses to overwrite an existing `<date>-<host>` result file, `.md` or
+`.json`; move it first or pick another `--out-dir`. It measures idle RSS of
+`orca-rs serve` + `orca-ptyd`, startup to a working `status.get`, `status.get`
+p50/p95, `terminal.read` p50/p95 over a 20k-line scrollback, and RSS with 10 fake
+agents held for `--duration` seconds. The raw unix-socket client is Python, not
+the Node CLI, so Node startup is not measured. Every timed call opens its own
+connection, sends one frame and reads the reply, exactly as the stock CLI does
+per invocation, and both columns use that one definition. Every run uses a temp
+data folder and is removed afterwards; Ctrl-C, SIGTERM and SIGHUP all run the
+same cleanup, and `bench.sh` passes those signals on to the client, so an
+interrupted run leaves no process or temp dir. The fake agents never touch a
+model.
 
 `--compare-orcad` is read-only: it sums `VmRSS` from the existing orcad
 processes' `/proc/<pid>/status` and times `status.get` on orcad's **existing**
 unix socket using the endpoint and token from `~/.config/orca/orca-runtime.json`,
 exactly the read the stock CLI does. It never starts, stops or writes anything,
-and startup/agent numbers stay orca-rs only. Without the flag, no live Orca
-process or file is touched.
+and startup/agent numbers stay orca-rs only. Process command lines are not
+recorded, only a role label and the RSS, because orcad's command line carries the
+pairing address and IPs. Without the flag, no live Orca process or file is
+touched.
 
 ## Cutover switch (D7, off by default)
 
@@ -191,10 +203,14 @@ orca status --json      # runtimeId matches ~/.config/orca-rs/orca-runtime.json
 ```
 
 `--status` reports whether the shim and marker exist and whether the shim dir
-is first on `PATH`. `--disable` removes the shim and the marker (and only those)
-and leaves the stock install untouched. Neither command edits `~/.config/orca`,
-`orca-serve.service` or any shell rc file. `--shim-dir` overrides the shim
-location; a directory inside `~/.config/orca` is refused. Re-run `--enable`
+is first on `PATH`, and warns when the recorded Node binary or CLI bundle is
+gone. `--disable` removes the marker, and removes the shim only when it carries
+the generated-by header and the marker records that path; a directory is removed
+only when the marker says `--enable` created it and it is empty. Anything else is
+left alone with a warning, and the stock install is never touched. `--enable`
+and `--disable` and `--status` all refuse a shim directory inside
+`~/.config/orca`. Neither command edits `~/.config/orca`, `orca-serve.service` or
+any shell rc file. `--shim-dir` overrides the shim location. Re-run `--enable`
 after a stock Orca upgrade that moves the Node or CLI bundle path.
 
 ## Side-by-side guarantees
