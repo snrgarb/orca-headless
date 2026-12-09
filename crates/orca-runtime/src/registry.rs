@@ -138,6 +138,8 @@ pub struct HandlerContext {
     pub hooks: std::sync::Arc<crate::agent_hooks::AgentHooks>,
     /// Signalling for `check --wait` and coordinator wake-ups.
     pub orchestration: std::sync::Arc<crate::orchestration::Hub>,
+    /// Launch the PTY daemon in its own systemd scope (packaged unit only).
+    pub ptyd_systemd_scope: bool,
 }
 
 /// Method name → handler.
@@ -245,6 +247,7 @@ mod tests {
             workspaces_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data/workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
             orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
+            ptyd_systemd_scope: false,
         }
     }
 

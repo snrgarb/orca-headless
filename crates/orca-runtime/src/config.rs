@@ -43,6 +43,14 @@ pub struct ServerSection {
     /// Where `worktree.create` puts new checkouts. Defaults to
     /// `<data_dir>/workspaces`, matching stock Orca's sibling workspace layout.
     pub workspaces_dir: Option<PathBuf>,
+    /// Launch `orca-ptyd` through `systemd-run --user --scope` so it lives in
+    /// its own transient scope instead of the runtime's service cgroup.
+    ///
+    /// Off by default: a plain detached daemon already survives a runtime
+    /// crash. It is enabled by the packaged systemd unit, where a
+    /// `KillMode=process` restart must not take the PTY daemon (and with it
+    /// every agent PTY) down.
+    pub ptyd_systemd_scope: bool,
 }
 
 impl Default for ServerSection {
@@ -52,6 +60,7 @@ impl Default for ServerSection {
             keepalive_seconds: DEFAULT_KEEPALIVE_SECONDS,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             workspaces_dir: None,
+            ptyd_systemd_scope: false,
         }
     }
 }
@@ -490,6 +499,24 @@ mod tests {
             config.websocket.is_none(),
             "the transport is off by default"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_ptyd_scope_launch_is_off_unless_the_config_enables_it() -> Result<()> {
+        let config = FileConfig::default();
+        assert!(
+            !config.server.ptyd_systemd_scope,
+            "a plain detached daemon is the default launch"
+        );
+
+        let config: FileConfig = toml::from_str(
+            r#"
+            [server]
+            ptyd_systemd_scope = true
+            "#,
+        )?;
+        assert!(config.server.ptyd_systemd_scope);
         Ok(())
     }
 

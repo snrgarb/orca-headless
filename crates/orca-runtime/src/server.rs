@@ -356,6 +356,7 @@ mod tests {
             workspaces_dir: data_dir.join("workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
             orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
+            ptyd_systemd_scope: false,
             data_dir,
         })
     }

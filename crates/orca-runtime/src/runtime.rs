@@ -85,6 +85,7 @@ pub async fn serve(config: Config) -> Result<()> {
         workspaces_dir: config.workspaces_dir.clone(),
         hooks: hooks.clone(),
         orchestration: orchestration.clone(),
+        ptyd_systemd_scope: config.server.ptyd_systemd_scope,
     });
     // The monitor only signals from the store; it never owns a worker's
     // terminal, and it is aborted with the runtime process.

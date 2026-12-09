@@ -254,26 +254,26 @@ impl Client {
         if let Ok(client) = Self::connect(data_dir).await {
             return Ok(client);
         }
-        let spawn_result = spawn::spawn_daemon(
+        // If the launcher itself cannot start (missing binary, and the
+        // `systemd-run` scope fallback failed too) nothing will ever answer,
+        // so fail now instead of polling the full spawn timeout and blaming
+        // the daemon.
+        spawn::spawn_daemon(
             data_dir,
             &SpawnOptions {
                 systemd_scope: options.systemd_scope,
                 scrollback_bytes: options.scrollback_bytes,
                 log: options.daemon_log.clone(),
             },
-        );
+        )
+        .context("could not start orca-ptyd")?;
         let deadline = Instant::now() + options.spawn_timeout;
         loop {
             match Self::connect(data_dir).await {
                 Ok(client) => return Ok(client),
                 Err(error) => {
                     if Instant::now() >= deadline {
-                        return match spawn_result {
-                            Err(spawn_error) => {
-                                Err(spawn_error).context("could not start orca-ptyd")
-                            }
-                            Ok(_) => Err(error).context("orca-ptyd did not answer after spawning"),
-                        };
+                        return Err(error).context("orca-ptyd did not answer after spawning");
                     }
                 }
             }

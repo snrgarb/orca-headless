@@ -1,0 +1,20 @@
+[Unit]
+Description=orca-rs runtime (lightweight Orca-compatible runtime)
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=@PREFIX@/bin/orca-rs serve --data-dir %h/.config/orca-rs --config %h/.config/orca-rs/config.toml
+Environment=PATH=@SERVICE_PATH@
+Environment=ORCA_PTYD_BIN=@PREFIX@/bin/orca-ptyd
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+# Only the main process gets SIGTERM on stop. orca-ptyd is additionally started
+# in its own systemd scope (server.ptyd_systemd_scope in config.toml), so it is
+# outside this unit's cgroup and survives both `stop` and `restart`.
+KillMode=process
+
+[Install]
+WantedBy=default.target

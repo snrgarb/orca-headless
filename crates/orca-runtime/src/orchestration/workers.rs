@@ -167,6 +167,13 @@ async fn launch_worker(
     let pane_key = new_id(crate::ids::pane_key())?;
     let session_id = new_id(crate::ids::agent_session_id())?;
     let token = new_id(crate::ids::hook_token())?;
+    // Probe before touching the store: a rusqlite connection is not `Send`, so
+    // it must not be held across this await.
+    let opencode_major = if launch.agent == AgentKind::Opencode {
+        agent_launch::installed_opencode_major(launch.agent.binary()).await
+    } else {
+        None
+    };
     let plan = {
         let launch_context = LaunchContext {
             data_dir: &context.data_dir,
@@ -178,6 +185,7 @@ async fn launch_worker(
             port: context.hooks.port(),
             model: launch.model.as_deref(),
             effort: launch.effort.as_deref(),
+            opencode_major,
         };
         agent_launch::prepare(launch.agent, &launch_context).map_err(|error| {
             RpcError::new(
