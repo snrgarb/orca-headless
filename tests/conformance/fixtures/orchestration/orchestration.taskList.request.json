@@ -1,0 +1,7 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.taskList",
+  "orchestrationContractVersion": 1,
+  "params": {}
+}

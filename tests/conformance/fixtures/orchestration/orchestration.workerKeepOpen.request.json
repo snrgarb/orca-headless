@@ -1,0 +1,7 @@
+{
+  "id": "<id>",
+  "method": "orchestration.workerKeepOpen",
+  "params": {
+    "dispatch": "d1"
+  }
+}

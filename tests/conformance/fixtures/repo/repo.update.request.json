@@ -1,0 +1,10 @@
+{
+  "id": "<id>",
+  "method": "repo.update",
+  "params": {
+    "repo": "r1",
+    "updates": {
+      "browserProfileId": null
+    }
+  }
+}

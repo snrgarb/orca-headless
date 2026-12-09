@@ -1,0 +1,11 @@
+{
+  "result": {
+    "wait": {
+      "condition": "exit",
+      "exitCode": 0,
+      "handle": "t1",
+      "satisfied": true,
+      "status": "exited"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "id": "<id>",
+  "method": "terminal.rename",
+  "params": {
+    "terminal": "t1",
+    "title": "y"
+  }
+}

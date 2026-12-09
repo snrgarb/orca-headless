@@ -1,0 +1,7 @@
+{
+  "id": "<id>",
+  "method": "terminal.resolvePane",
+  "params": {
+    "paneKey": "pk1"
+  }
+}

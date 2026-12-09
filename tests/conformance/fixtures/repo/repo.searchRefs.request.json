@@ -1,0 +1,8 @@
+{
+  "id": "<id>",
+  "method": "repo.searchRefs",
+  "params": {
+    "query": "foo",
+    "repo": "r1"
+  }
+}

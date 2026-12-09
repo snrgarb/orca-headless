@@ -1,0 +1,205 @@
+{
+  "cases": [
+    { "method": "status.get", "argv": ["status", "--json"] },
+
+    { "method": "repo.list", "argv": ["repo", "list", "--json"] },
+    { "method": "repo.add", "argv": ["repo", "add", "--path", "{data}", "--json"] },
+    { "method": "repo.show", "argv": ["repo", "show", "--repo", "r1", "--json"] },
+    { "method": "repo.update", "argv": ["repo", "set", "--repo", "r1", "--browser-profile", "inherit", "--json"] },
+    { "method": "repo.setHidden", "argv": ["repo", "hide", "--repo", "r1", "--json"] },
+    { "method": "repo.setBaseRef", "argv": ["repo", "set-base-ref", "--repo", "r1", "--ref", "main", "--json"] },
+    { "method": "repo.searchRefs", "argv": ["repo", "search-refs", "--repo", "r1", "--query", "foo", "--json"] },
+
+    { "method": "worktree.list", "argv": ["worktree", "list", "--json"] },
+    { "method": "worktree.show", "argv": ["worktree", "show", "--worktree", "w1", "--json"] },
+    { "method": "worktree.create", "argv": ["worktree", "create", "--name", "t1", "--repo", "r1", "--json"] },
+    { "method": "worktree.rm", "argv": ["worktree", "rm", "--worktree", "w1", "--json"] },
+    { "method": "worktree.set", "argv": ["worktree", "set", "--worktree", "w1", "--display-name", "hi", "--json"] },
+    { "method": "worktree.activate", "argv": ["worktree", "activate", "--worktree", "w1", "--json"] },
+    { "method": "worktree.ps", "argv": ["worktree", "ps", "--json"] },
+    {
+      "method": "worktree.lineageList",
+      "argv": ["worktree", "show", "--worktree", "w1", "--json"],
+      "exit": 1,
+      "note": "Only requested when a row carries a cross-store parent; forced with a worktree.show override. The CLI then compares the lineage rows and exits 1 because the stub's rows do not describe a real remote installation.",
+      "overrides": {
+        "worktree.show": {
+          "result": {
+            "worktree": {
+              "id": "w1",
+              "repoId": "r1",
+              "name": "main",
+              "path": "$DATA",
+              "branch": "main",
+              "hostId": "local",
+              "crossStoreLineage": { "parent": { "id": "remote-1" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "worktree.resolveCallerParent",
+      "source": "synthesised",
+      "note": "Only called when nesting a worker across machines (remote environment). The 1.4.279 CLI cannot reach it against a local temp runtime.",
+      "request": {
+        "id": "<id>",
+        "method": "worktree.resolveCallerParent",
+        "params": { "parentWorktree": "id:w1", "cwdParentWorktree": null }
+      }
+    },
+
+    { "method": "terminal.create", "argv": ["terminal", "create", "--title", "x", "--json"] },
+    { "method": "terminal.list", "argv": ["terminal", "list", "--json"] },
+    { "method": "terminal.show", "argv": ["terminal", "show", "--terminal", "t1", "--json"] },
+    { "method": "terminal.read", "argv": ["terminal", "read", "--terminal", "t1", "--json"] },
+    { "method": "terminal.send", "argv": ["terminal", "send", "--terminal", "t1", "--text", "hi", "--enter", "--json"] },
+    { "method": "terminal.wait", "argv": ["terminal", "wait", "--terminal", "t1", "--for", "exit", "--timeout-ms", "1000", "--json"] },
+    { "method": "terminal.close", "argv": ["terminal", "close", "--terminal", "t1", "--json"] },
+    { "method": "terminal.stop", "argv": ["terminal", "stop", "--worktree", "w1", "--json"] },
+    { "method": "terminal.closeAll", "argv": ["terminal", "close", "--worktree", "w1", "--all", "--json"] },
+    { "method": "terminal.split", "argv": ["terminal", "split", "--terminal", "t1", "--json"] },
+    { "method": "terminal.rename", "argv": ["terminal", "rename", "--terminal", "t1", "--title", "y", "--json"] },
+    { "method": "terminal.setPaneTitle", "argv": ["terminal", "set-pane-title", "--terminal", "t1", "--title", "z", "--json"] },
+    { "method": "terminal.focus", "argv": ["terminal", "switch", "--terminal", "t1", "--json"] },
+    {
+      "method": "terminal.resolveActive",
+      "argv": ["orchestration", "run-current", "--json"],
+      "note": "Resolved as part of the orchestration caller lookup."
+    },
+    {
+      "method": "terminal.resolveIdentity",
+      "argv": ["orchestration", "run-create", "--objective", "obj", "--json"],
+      "env": { "ORCA_TERMINAL_HANDLE": "t1", "ORCA_PANE_KEY": "pk1" },
+      "note": "Capture-only env vars fake a live agent terminal so the CLI validates the handle. The runtime socket still comes from the temp runtime file.",
+      "overrides": {
+        "terminal.resolveIdentity": { "result": { "identity": { "live": false } } }
+      }
+    },
+    {
+      "method": "terminal.resolvePane",
+      "argv": ["orchestration", "run-create", "--objective", "obj", "--json"],
+      "env": { "ORCA_TERMINAL_HANDLE": "t1", "ORCA_PANE_KEY": "pk1" },
+      "note": "Reached when the env handle is not live and a pane key is present.",
+      "overrides": {
+        "terminal.resolveIdentity": { "result": { "identity": { "live": false } } }
+      }
+    },
+
+    { "method": "terminalDaemon.severedStatus", "argv": ["terminal-daemon", "status", "--json"] },
+    {
+      "method": "terminalDaemon.restartSevered",
+      "argv": ["terminal-daemon", "restart", "--yes", "--json"],
+      "overrides": {
+        "terminalDaemon.severedStatus": { "result": { "severed": { "liveSessionCount": 0 } } }
+      }
+    },
+
+    {
+      "method": "agent.launch",
+      "argv": ["agent", "launch", "--agent", "claude", "--json"],
+      "drop_capabilities": ["agent.launch.replay-required.v1"],
+      "note": "While agent.launch.replay-required.v1 is advertised every launch goes through agent.launchReplay with a fresh operation id, so the plain methods needs the capability withheld."
+    },
+    {
+      "method": "agent.launchReplay",
+      "argv": [
+        "agent", "launch", "--agent", "claude",
+        "--retry-launch", "1704067200000-0123456789abcdef0123456789abcdef",
+        "--json"
+      ]
+    },
+    { "method": "agent.list", "argv": ["agent", "list", "--json"] },
+    { "method": "agent.read", "argv": ["agent", "read", "a1", "--json"] },
+    { "method": "agent.show", "argv": ["agent", "show", "a1", "--json"] },
+    { "method": "agentSession.rename", "argv": ["chat", "rename", "--session", "s1", "--name", "n", "--json"] },
+
+    { "method": "preflight.installedAgents", "argv": ["agent", "installed", "--json"] },
+    {
+      "method": "preflight.detectAgents",
+      "argv": ["agent", "installed", "--json"],
+      "note": "Fallback probe when the runtime does not implement preflight.installedAgents.",
+      "overrides": {
+        "preflight.installedAgents": {
+          "error": { "code": "method_not_found", "message": "method not found: preflight.installedAgents" }
+        }
+      }
+    },
+    {
+      "method": "settings.getAgentLaunch",
+      "argv": ["agent", "installed", "--json"],
+      "note": "Fallback probe alongside preflight.detectAgents.",
+      "overrides": {
+        "preflight.installedAgents": {
+          "error": { "code": "method_not_found", "message": "method not found: preflight.installedAgents" }
+        }
+      }
+    },
+
+    { "method": "orchestration.dispatch", "argv": ["orchestration", "dispatch", "--task", "tk1", "--to", "t1", "--json"] },
+    { "method": "orchestration.dispatchShow", "argv": ["orchestration", "dispatch-show", "--task", "tk1", "--json"] },
+    { "method": "orchestration.workerList", "argv": ["orchestration", "worker-list", "--json"] },
+    { "method": "orchestration.workerRead", "argv": ["orchestration", "worker-read", "--dispatch", "d1", "--json"] },
+    { "method": "orchestration.workerShow", "argv": ["orchestration", "worker-show", "--dispatch", "d1", "--json"] },
+    { "method": "orchestration.workerStart", "argv": ["orchestration", "worker-start", "--spec", "s", "--worktree", "current", "--agent", "claude", "--json"] },
+    { "method": "orchestration.workerStop", "argv": ["orchestration", "worker-stop", "--dispatch", "d1", "--json"] },
+    { "method": "orchestration.workerRelease", "argv": ["orchestration", "worker-release", "--dispatch", "d1", "--json"] },
+    { "method": "orchestration.workerRetain", "argv": ["orchestration", "worker-keep-open", "--dispatch", "d1", "--json"] },
+    { "method": "orchestration.workerAbandon", "argv": ["orchestration", "worker-abandon", "--dispatch", "d1", "--json"] },
+    {
+      "method": "orchestration.workerKeepOpen",
+      "source": "synthesised",
+      "note": "Registered by the runtime (orcad-server.js) but never called by the 1.4.279 CLI: `worker-keep-open` maps to orchestration.workerRetain.",
+      "request": {
+        "id": "<id>",
+        "method": "orchestration.workerKeepOpen",
+        "params": { "dispatch": "d1" }
+      }
+    },
+    { "method": "orchestration.check", "argv": ["orchestration", "check", "--terminal", "t1", "--json"] },
+    { "method": "orchestration.send", "argv": ["orchestration", "send", "--subject", "s", "--body", "b", "--to", "t1", "--json"] },
+    { "method": "orchestration.reply", "argv": ["orchestration", "reply", "--id", "m1", "--body", "b", "--json"] },
+    { "method": "orchestration.inbox", "argv": ["orchestration", "inbox", "--terminal", "t1", "--json"] },
+    { "method": "orchestration.ask", "argv": ["orchestration", "ask", "--question", "q", "--json"] },
+    { "method": "orchestration.approvalAnswer", "argv": ["orchestration", "deny", "--dispatch", "d1", "--prompt", "p1", "--reason", "r", "--json"] },
+    { "method": "orchestration.taskCreate", "argv": ["orchestration", "task-create", "--spec", "spec", "--json"] },
+    { "method": "orchestration.taskUpdate", "argv": ["orchestration", "task-update", "--id", "tk1", "--status", "completed", "--json"] },
+    { "method": "orchestration.taskList", "argv": ["orchestration", "task-list", "--json"] },
+    { "method": "orchestration.gateCreate", "argv": ["orchestration", "gate-create", "--task", "tk1", "--question", "q", "--json"] },
+    { "method": "orchestration.gateList", "argv": ["orchestration", "gate-list", "--json"] },
+    { "method": "orchestration.gateResolve", "argv": ["orchestration", "gate-resolve", "--id", "g1", "--resolution", "r", "--json"] },
+    { "method": "orchestration.runCreate", "argv": ["orchestration", "run-create", "--objective", "obj", "--json"] },
+    { "method": "orchestration.runCurrent", "argv": ["orchestration", "run-current", "--json"] },
+    { "method": "orchestration.runList", "argv": ["orchestration", "run-list", "--json"] },
+    { "method": "orchestration.runShow", "argv": ["orchestration", "run-show", "--id", "run1", "--json"] },
+    { "method": "orchestration.runUse", "argv": ["orchestration", "run-use", "--id", "run1", "--json"] },
+    {
+      "method": "orchestration.runStop",
+      "source": "synthesised",
+      "note": "Registered by the runtime but not reachable from a 1.4.279 CLI command.",
+      "request": {
+        "id": "<id>",
+        "method": "orchestration.runStop",
+        "params": { "id": "run1" }
+      }
+    },
+    { "method": "orchestration.reset", "argv": ["orchestration", "reset", "--messages", "--json"] },
+    { "method": "orchestration.requestShow", "argv": ["orchestration", "request-show", "--request", "req1", "--json"] },
+    {
+      "method": "orchestration.callerShow",
+      "source": "synthesised",
+      "note": "Only called from inside an Orca agent session (ORCA_AGENT_SESSION_ID). Never reachable from a bare shell.",
+      "request": { "id": "<id>", "method": "orchestration.callerShow" }
+    },
+    {
+      "method": "orchestration.partyLocation",
+      "source": "synthesised",
+      "note": "Only called for an agent session address; requires ORCA_AGENT_SESSION_ID.",
+      "request": {
+        "id": "<id>",
+        "method": "orchestration.partyLocation",
+        "params": { "address": "agent_session:unknown" }
+      }
+    }
+  ]
+}

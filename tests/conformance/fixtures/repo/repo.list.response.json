@@ -1,0 +1,12 @@
+{
+  "result": {
+    "repos": [
+      {
+        "id": "r1",
+        "kind": "git",
+        "name": "proj",
+        "path": "$DATA"
+      }
+    ]
+  }
+}

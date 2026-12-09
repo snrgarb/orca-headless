@@ -1,0 +1,7 @@
+{
+  "id": "<id>",
+  "method": "orchestration.partyLocation",
+  "params": {
+    "address": "agent_session:unknown"
+  }
+}

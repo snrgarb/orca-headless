@@ -1,0 +1,8 @@
+{
+  "id": "<id>",
+  "method": "repo.setBaseRef",
+  "params": {
+    "ref": "main",
+    "repo": "r1"
+  }
+}

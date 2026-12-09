@@ -1,0 +1,9 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.runShow",
+  "orchestrationContractVersion": 1,
+  "params": {
+    "id": "run1"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "id": "<id>",
+  "method": "terminal.split",
+  "params": {
+    "terminal": "t1"
+  }
+}

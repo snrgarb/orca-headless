@@ -1,0 +1,15 @@
+{
+  "id": "<id>",
+  "method": "worktree.create",
+  "params": {
+    "activate": false,
+    "cliProvenanceRequest": {},
+    "cwdParentWorktree": "id:w1",
+    "displayName": "t1",
+    "displayNameKind": "user",
+    "name": "t1",
+    "noParent": false,
+    "repo": "r1",
+    "runHooks": false
+  }
+}

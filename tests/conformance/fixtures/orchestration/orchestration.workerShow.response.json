@@ -1,0 +1,13 @@
+{
+  "result": {
+    "dispatch": {
+      "id": "d1",
+      "state": "running",
+      "taskId": "tk1"
+    },
+    "worker": {
+      "stage": "executing",
+      "state": "running"
+    }
+  }
+}

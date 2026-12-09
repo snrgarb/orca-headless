@@ -1,0 +1,13 @@
+{
+  "id": "<id>",
+  "method": "worktree.rm",
+  "params": {
+    "allowFailedArchiveHook": false,
+    "allowUnverifiedPtyStop": false,
+    "force": false,
+    "hostId": "local",
+    "runHooks": false,
+    "waitForBackgroundRemoval": true,
+    "worktree": "w1"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": "<id>",
+  "method": "terminal.wait",
+  "params": {
+    "for": "exit",
+    "terminal": "t1",
+    "timeoutMs": 1000
+  }
+}

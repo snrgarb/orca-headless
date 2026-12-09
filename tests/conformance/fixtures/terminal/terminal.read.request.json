@@ -1,0 +1,7 @@
+{
+  "id": "<id>",
+  "method": "terminal.read",
+  "params": {
+    "terminal": "t1"
+  }
+}

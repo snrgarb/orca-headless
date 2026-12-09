@@ -1,0 +1,13 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.send",
+  "orchestrationContractVersion": 1,
+  "orchestrationRequestId": "<uuid>",
+  "params": {
+    "body": "b",
+    "devMode": false,
+    "subject": "s",
+    "to": "t1"
+  }
+}

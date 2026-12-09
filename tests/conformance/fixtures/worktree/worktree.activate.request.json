@@ -1,0 +1,8 @@
+{
+  "id": "<id>",
+  "method": "worktree.activate",
+  "params": {
+    "navigation": "host",
+    "worktree": "w1"
+  }
+}

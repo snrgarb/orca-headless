@@ -1,0 +1,13 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.workerStart",
+  "orchestrationContractVersion": 1,
+  "orchestrationRequestId": "<uuid>",
+  "params": {
+    "agent": "claude",
+    "devMode": false,
+    "spec": "s",
+    "worktree": "current"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "result": {
+    "installationId": "inst1",
+    "totalCount": 1,
+    "worktrees": [
+      {
+        "branch": "main",
+        "hostId": "local",
+        "id": "w1",
+        "name": "main",
+        "path": "$DATA",
+        "repoId": "r1",
+        "worktreeId": "w1"
+      }
+    ]
+  }
+}

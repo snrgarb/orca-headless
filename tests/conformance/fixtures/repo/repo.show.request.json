@@ -1,0 +1,7 @@
+{
+  "id": "<id>",
+  "method": "repo.show",
+  "params": {
+    "repo": "r1"
+  }
+}

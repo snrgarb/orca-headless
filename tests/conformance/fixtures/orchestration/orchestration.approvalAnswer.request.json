@@ -1,0 +1,13 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.approvalAnswer",
+  "orchestrationContractVersion": 1,
+  "orchestrationRequestId": "<uuid>",
+  "params": {
+    "decision": "deny",
+    "dispatch": "d1",
+    "prompt": "p1",
+    "reason": "r"
+  }
+}

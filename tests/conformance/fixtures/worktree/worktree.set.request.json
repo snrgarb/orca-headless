@@ -1,0 +1,9 @@
+{
+  "id": "<id>",
+  "method": "worktree.set",
+  "params": {
+    "displayName": "hi",
+    "noParent": false,
+    "worktree": "w1"
+  }
+}
