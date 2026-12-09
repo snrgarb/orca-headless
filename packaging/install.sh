@@ -55,6 +55,10 @@ die() {
     exit 1
 }
 
+warn() {
+    printf 'install.sh: warning: %s\n' "$*" >&2
+}
+
 say() {
     printf '%s\n' "$*"
 }
@@ -107,12 +111,26 @@ BIN_DIR="$PREFIX/bin"
 UNIT_FILE="$UNIT_DIR/orca-rs.service"
 SHARE_DIR="$PREFIX/share/orca-rs"
 MANIFEST="$SHARE_DIR/install-manifest.txt"
-DATA_DIR="$HOME/.config/orca-rs"
+DATA_DIR=$(realpath -m -- "$HOME/.config/orca-rs")
 CONFIG_FILE="$DATA_DIR/config.toml"
-STOCK_DIR="$HOME/.config/orca"
+STOCK_DIR=$(realpath -m -- "$HOME/.config/orca")
+
+# The unit interpolates the prefix and the agent PATH into systemd's own
+# syntax, where whitespace splits argv and `%` starts a specifier. Refuse such
+# values with a clear error rather than guessing at systemd's escaping rules.
+require_unit_safe_path() {
+    local label=$1 value=$2
+    if [[ $value == *[[:space:]]* || $value == *%* || $value == *'"'* ||
+        $value == *"'"* || $value == *\\* ]]; then
+        die "$label cannot go into a systemd unit unchanged (whitespace, quotes, %, or backslash): $value"
+    fi
+}
+require_unit_safe_path "--prefix" "$PREFIX"
+require_unit_safe_path "--unit-dir" "$UNIT_DIR"
+require_unit_safe_path "--path" "$SERVICE_PATH"
 
 for path in "$PREFIX" "$UNIT_DIR" "$DATA_DIR"; do
-    case "$(realpath -m -- "$path")/" in
+    case "$path/" in
         "$STOCK_DIR"/*) die "refusing to write inside the stock Orca folder: $path" ;;
     esac
 done
@@ -145,49 +163,159 @@ level = "info"
 EOF
 }
 
+# Render the unit template. Values go through `ENVIRON`, not `-v` or a shell
+# `${text//...}` substitution, so `&` and `\` in them are literal bytes and are
+# never expanded by bash or by a regex replacement.
 render_unit() {
-    local text
-    text=$(<"$UNIT_TEMPLATE")
-    text=${text//@PREFIX@/$PREFIX}
-    text=${text//@SERVICE_PATH@/$SERVICE_PATH}
-    printf '%s\n' "$text"
+    ORCA_UNIT_PREFIX=$PREFIX ORCA_UNIT_PATH=$SERVICE_PATH \
+        awk '
+            function replace(text, needle, value,   out, at) {
+                out = ""
+                while ((at = index(text, needle)) > 0) {
+                    out = out substr(text, 1, at - 1) value
+                    text = substr(text, at + length(needle))
+                }
+                return out text
+            }
+            {
+                line = replace($0, "@PREFIX@", ENVIRON["ORCA_UNIT_PREFIX"])
+                line = replace(line, "@SERVICE_PATH@", ENVIRON["ORCA_UNIT_PATH"])
+                print line
+            }
+        ' "$UNIT_TEMPLATE"
+}
+
+# Refuse to write through a symlink: a pre-existing link at one of our paths is
+# not something this script installed.
+refuse_symlink_target() {
+    if [[ -L $1 ]]; then
+        die "refusing to write $1: it is a symlink"
+    fi
+}
+
+# Write a file via a temporary neighbour and `rename`, so the write never
+# follows a symlink at the destination and never leaves a half-written file.
+write_file_atomic() {
+    local path=$1 mode=$2 temp
+    refuse_symlink_target "$path"
+    temp="$(dirname -- "$path")/.$(basename -- "$path").tmp.$$"
+    rm -f -- "$temp"
+    cat >"$temp"
+    chmod "$mode" -- "$temp"
+    mv -f -- "$temp" "$path"
+}
+
+# Resolve a manifest entry to one of the exact paths this script derives, or
+# fail. A tampered or corrupted manifest therefore cannot name an arbitrary
+# file: its paths are only a hint about which of ours were installed.
+resolve_owned_path() {
+    local raw=$1 candidate
+    # `-s`: resolve `..` lexically but do not follow a symlink, so a link at one
+    # of our paths is seen as itself and refused by remove_installed_file.
+    candidate=$(realpath -m -s -- "$raw" 2>/dev/null) || return 1
+    case "$candidate/" in
+        "$STOCK_DIR"/*) return 1 ;;
+        "$PREFIX"/* | "$UNIT_DIR"/* | "$DATA_DIR"/*) ;;
+        *) return 1 ;;
+    esac
+    case "$candidate" in
+        "$BIN_DIR/orca-rs" | "$BIN_DIR/orca-ptyd" | "$UNIT_FILE" | "$CONFIG_FILE")
+            printf '%s\n' "$candidate"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+remove_installed_file() {
+    local path=$1
+    if [[ -L $path ]]; then
+        warn "not removing $path: it is a symlink, not a file this script installed"
+        return
+    fi
+    if [[ -e $path ]]; then
+        if ((DRY_RUN)); then
+            say "would remove $path"
+        else
+            rm -f -- "$path"
+            say "removed $path"
+        fi
+    fi
+}
+
+remove_installed_config() {
+    local path=$1
+    if [[ -L $path ]]; then
+        warn "not removing $path: it is a symlink, not the config this script wrote"
+        return
+    fi
+    if [[ -f $path ]] && cmp -s -- "$path" <(default_config); then
+        if ((DRY_RUN)); then
+            say "would remove unmodified default config $path"
+        else
+            rm -f -- "$path"
+            say "removed unmodified default config $path"
+        fi
+    elif [[ -f $path ]]; then
+        say "kept $path (edited since install)"
+    fi
 }
 
 # ---------------------------------------------------------------- uninstall --
 
 uninstall() {
+    if [[ -L $MANIFEST ]]; then
+        warn "refusing to read $MANIFEST: it is a symlink; nothing to remove"
+        return
+    fi
     if [[ ! -f $MANIFEST ]]; then
         say "no orca-rs install manifest at $MANIFEST; nothing to remove"
         return
     fi
-    local kind path
-    while IFS=$'\t' read -r kind path; do
+
+    local -A listed=()
+    local kind raw target
+    while IFS=$'\t' read -r kind raw || [[ -n $kind ]]; do
         case "$kind" in
-            ''|'#'*) continue ;;
+            '' | '#'*) continue ;;
             file)
-                if [[ -e $path ]]; then
-                    if ((DRY_RUN)); then
-                        say "would remove $path"
-                    else
-                        rm -f -- "$path"
-                        say "removed $path"
-                    fi
+                if ! target=$(resolve_owned_path "$raw"); then
+                    warn "ignoring manifest entry for $raw: not a path this script installs"
+                    continue
                 fi
+                if [[ $target == "$CONFIG_FILE" ]]; then
+                    warn "ignoring manifest entry for $raw: that is the config, not an installed file"
+                    continue
+                fi
+                listed[$target]=file
                 ;;
             config)
-                if [[ -f $path ]] && cmp -s -- "$path" <(default_config); then
-                    if ((DRY_RUN)); then
-                        say "would remove unmodified default config $path"
-                    else
-                        rm -f -- "$path"
-                        say "removed unmodified default config $path"
-                    fi
-                elif [[ -f $path ]]; then
-                    say "kept $path (edited since install)"
+                if ! target=$(resolve_owned_path "$raw"); then
+                    warn "ignoring manifest entry for $raw: not a path this script installs"
+                    continue
                 fi
+                if [[ $target != "$CONFIG_FILE" ]]; then
+                    warn "ignoring manifest entry for $raw: that is not the config file"
+                    continue
+                fi
+                listed[$target]=config
+                ;;
+            *)
+                warn "ignoring unknown manifest entry '$kind' for $raw"
                 ;;
         esac
     done <"$MANIFEST"
+
+    # Remove from the paths this script derives, never from a path the manifest
+    # supplied. The manifest only says which of them were installed.
+    local path
+    for path in "$BIN_DIR/orca-rs" "$BIN_DIR/orca-ptyd" "$UNIT_FILE"; do
+        if [[ ${listed[$path]:-} == file ]]; then
+            remove_installed_file "$path"
+        fi
+    done
+    if [[ ${listed[$CONFIG_FILE]:-} == config ]]; then
+        remove_installed_config "$CONFIG_FILE"
+    fi
 
     if ((DRY_RUN)); then
         say "would remove $MANIFEST"
@@ -262,10 +390,13 @@ install_files() {
     fi
 
     mkdir -p -- "$BIN_DIR" "$UNIT_DIR" "$SHARE_DIR"
-    install -m 0755 -- "$BINARIES/orca-rs" "$BIN_DIR/orca-rs"
-    install -m 0755 -- "$BINARIES/orca-ptyd" "$BIN_DIR/orca-ptyd"
-    render_unit >"$UNIT_FILE"
-    chmod 0644 -- "$UNIT_FILE"
+    local name
+    for name in orca-rs orca-ptyd; do
+        refuse_symlink_target "$BIN_DIR/$name"
+        install -m 0755 -- "$BINARIES/$name" "$BIN_DIR/$name"
+    done
+    render_unit | write_file_atomic "$UNIT_FILE" 0644
+    refuse_symlink_target "$MANIFEST"
 
     {
         printf '# orca-rs install manifest v1\n'
@@ -279,8 +410,7 @@ install_files() {
 
     if ((config_created)); then
         mkdir -p -- "$DATA_DIR"
-        default_config >"$CONFIG_FILE"
-        chmod 0600 -- "$CONFIG_FILE"
+        default_config | write_file_atomic "$CONFIG_FILE" 0600
         say "wrote default config $CONFIG_FILE"
     else
         say "kept existing config $CONFIG_FILE (edits are never overwritten)"

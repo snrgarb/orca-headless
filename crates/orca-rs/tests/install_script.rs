@@ -53,15 +53,19 @@ impl Fixture {
     }
 
     fn run(&self, extra: &[&str]) -> Result<Output> {
+        self.run_paths(&self.prefix, &self.unit_dir, extra)
+    }
+
+    fn run_paths(&self, prefix: &Path, unit_dir: &Path, extra: &[&str]) -> Result<Output> {
         let mut command = Command::new("bash");
         command.arg(script());
         command.args([
             "--binaries",
             self.binaries.path().to_str().context("binaries path")?,
             "--prefix",
-            self.prefix.to_str().context("prefix path")?,
+            prefix.to_str().context("prefix path")?,
             "--unit-dir",
-            self.unit_dir.to_str().context("unit dir path")?,
+            unit_dir.to_str().context("unit dir path")?,
         ]);
         command.args(extra);
         command.env_clear();
@@ -247,6 +251,151 @@ fn writing_into_the_stock_orca_folder_is_refused() -> Result<()> {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("stock Orca"));
     assert!(!stock.join("nested").exists());
+    Ok(())
+}
+
+#[test]
+fn uninstall_ignores_a_tampered_manifest() -> Result<()> {
+    let fixture = Fixture::new()?;
+    success(&fixture.run(&[])?)?;
+    // A victim file outside every install root, and the stock wrapper inside
+    // ~/.config/orca, both appended to the manifest by an attacker (or a
+    // corrupted file). Uninstall must not trust either path.
+    let victim = fixture.home.path().join("victim.txt");
+    std::fs::write(&victim, b"do not remove me\n")?;
+    let stock_wrapper = fixture.home.path().join(".config/orca/cli/bin/orca");
+    std::fs::create_dir_all(stock_wrapper.parent().unwrap())?;
+    std::fs::write(&stock_wrapper, b"#!/bin/sh\n# stock wrapper\nexit 0\n")?;
+    let mut manifest = std::fs::read_to_string(fixture.manifest())?;
+    manifest.push_str(&format!("file\t{}\n", victim.display()));
+    manifest.push_str(&format!("file\t{}\n", stock_wrapper.display()));
+    manifest.push_str(&format!(
+        "file\t{}/nested/../../victim.txt\n",
+        fixture.prefix.display()
+    ));
+    std::fs::write(fixture.manifest(), manifest)?;
+
+    let output = fixture.run(&["--uninstall"])?;
+    let stdout = success(&output)?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    assert_eq!(
+        std::fs::read(&victim)?,
+        b"do not remove me\n",
+        "a tampered manifest must never delete an arbitrary path"
+    );
+    assert_eq!(
+        std::fs::read(&stock_wrapper)?,
+        b"#!/bin/sh\n# stock wrapper\nexit 0\n",
+        "the stock wrapper must survive"
+    );
+    assert!(
+        stderr.contains("ignoring manifest entry") && stderr.contains("victim.txt"),
+        "each ignored entry is reported: {stderr}"
+    );
+    assert!(
+        stderr.contains(&stock_wrapper.display().to_string()),
+        "the stock wrapper entry is reported: {stderr}"
+    );
+    // The files the script did install are still removed.
+    assert!(!fixture.prefix.join("bin/orca-rs").exists());
+    assert!(!fixture.prefix.join("bin/orca-ptyd").exists());
+    assert!(!fixture.unit().exists());
+    assert!(!fixture.manifest().exists());
+    assert!(stdout.contains("removed"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn uninstall_does_not_delete_through_a_symlink() -> Result<()> {
+    let fixture = Fixture::new()?;
+    success(&fixture.run(&[])?)?;
+    let target = fixture.home.path().join("someone-elses-binary");
+    std::fs::write(&target, b"keep me\n")?;
+    let installed = fixture.prefix.join("bin/orca-rs");
+    std::fs::remove_file(&installed)?;
+    std::os::unix::fs::symlink(&target, &installed)?;
+    let output = fixture.run(&["--uninstall"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("symlink"),
+        "the symlink is reported, not followed: {stderr}"
+    );
+    assert_eq!(std::fs::read(&target)?, b"keep me\n");
+    Ok(())
+}
+
+#[test]
+fn the_unit_renders_a_prefix_with_an_ampersand_literally() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let prefix = fixture.home.path().join("p&refix");
+    let unit_dir = fixture.home.path().join("units&more");
+    let output = fixture.run_paths(&prefix, &unit_dir, &["--dry-run"])?;
+    let stdout = success(&output)?;
+    assert!(
+        stdout.contains(&format!("ExecStart={}/bin/orca-rs serve", prefix.display())),
+        "an `&` in a path must not be expanded by the templater: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "Environment=ORCA_PTYD_BIN={}/bin/orca-ptyd",
+            prefix.display()
+        )),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn systemd_unsafe_paths_are_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for (label, prefix, unit_dir) in [
+        (
+            "space",
+            fixture.home.path().join("pa refix"),
+            fixture.unit_dir.clone(),
+        ),
+        (
+            "percent",
+            fixture.home.path().join("pa%refix"),
+            fixture.unit_dir.clone(),
+        ),
+        (
+            "unit dir space",
+            fixture.prefix.clone(),
+            fixture.home.path().join("uni ts"),
+        ),
+    ] {
+        let output = fixture.run_paths(&prefix, &unit_dir, &["--dry-run"])?;
+        assert!(
+            !output.status.success(),
+            "{label}: an unsafe path must be refused"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            stderr.contains("systemd unit"),
+            "{label}: the error must explain why: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn installing_through_a_symlinked_unit_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    std::fs::create_dir_all(&fixture.unit_dir)?;
+    let target = fixture.home.path().join("elsewhere.service");
+    std::fs::write(&target, b"untouched\n")?;
+    std::os::unix::fs::symlink(&target, fixture.unit())?;
+    let output = fixture.run(&[])?;
+    assert!(!output.status.success(), "a symlinked unit is refused");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert_eq!(
+        std::fs::read(&target)?,
+        b"untouched\n",
+        "the symlink target must not be written"
+    );
     Ok(())
 }
 
