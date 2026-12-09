@@ -1,0 +1,124 @@
+//! Launching the daemon process.
+//!
+//! The default launch is a plain detached process: `setsid` so it is not in the
+//! runtime's session or process group, its standard streams redirected to a log
+//! file, and no wait — so a runtime restart or crash cannot take it down. When
+//! `systemd_scope` is set the daemon is launched through
+//! `systemd-run --user --scope` instead, which survives a `KillMode` restart of
+//! the runtime's unit. That path is off by default and not used by tests.
+
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{bail, Context, Result};
+
+use crate::{DEFAULT_SCROLLBACK_BYTES, LOG_FILE};
+
+/// How a spawned daemon should be launched.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnOptions {
+    /// Launch through `systemd-run --user --scope` instead of a plain child.
+    pub systemd_scope: bool,
+    /// Pass an explicit default scrollback to the daemon.
+    pub scrollback_bytes: Option<usize>,
+    /// Log file; defaults to `orca-ptyd.log` in the data directory.
+    pub log: Option<PathBuf>,
+}
+
+/// Spawn a detached daemon for `data_dir` and return its pid.
+pub fn spawn_daemon(data_dir: &Path, options: &SpawnOptions) -> Result<u32> {
+    fs::create_dir_all(data_dir).with_context(|| format!("create {}", data_dir.display()))?;
+    fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("restrict {}", data_dir.display()))?;
+    let binary = daemon_binary()?;
+    let log_path = options
+        .log
+        .clone()
+        .unwrap_or_else(|| data_dir.join(LOG_FILE));
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&log_path)
+        .with_context(|| format!("open daemon log {}", log_path.display()))?;
+    let stderr = log.try_clone().context("duplicate daemon log handle")?;
+
+    let scrollback = options.scrollback_bytes.unwrap_or(DEFAULT_SCROLLBACK_BYTES);
+    let daemon_args = [
+        "--data-dir".to_string(),
+        data_dir.display().to_string(),
+        "--scrollback".to_string(),
+        scrollback.to_string(),
+    ];
+
+    let mut command = if options.systemd_scope {
+        let mut command = Command::new("systemd-run");
+        command.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--",
+            &binary.display().to_string(),
+        ]);
+        command.args(&daemon_args);
+        command
+    } else {
+        let mut command = Command::new(&binary);
+        command.args(&daemon_args);
+        // Detach from the runtime's session and process group.
+        unsafe {
+            command.pre_exec(|| {
+                let _ = nix::unistd::setsid();
+                Ok(())
+            });
+        }
+        command
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(stderr));
+    let child = command
+        .spawn()
+        .with_context(|| format!("spawn {} for {}", binary.display(), data_dir.display()))?;
+    let pid = child.id();
+    // Dropping the handle does not kill the child; the daemon is detached.
+    drop(child);
+    Ok(pid)
+}
+
+/// Resolve the daemon binary: `ORCA_PTYD_BIN`, a sibling of the current
+/// executable, or `orca-ptyd` on `PATH`.
+pub fn daemon_binary() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("ORCA_PTYD_BIN") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        bail!("ORCA_PTYD_BIN={} is not a file", path.display());
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        // The daemon normally sits next to the runtime. Cargo may place test
+        // binaries a few directories down (`target/debug/build/.../out`), so
+        // walk up the ancestors as well.
+        for directory in executable.ancestors().skip(1).take(6) {
+            let candidate = directory.join("orca-ptyd");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            let candidate = directory.join("orca-ptyd");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    bail!("cannot find orca-ptyd; set ORCA_PTYD_BIN or put it on PATH")
+}

@@ -234,6 +234,19 @@ dependencies = [
 [[package]]
 name = "orca-ptyd"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom",
+ "libc",
+ "nix",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "orca-rs"
