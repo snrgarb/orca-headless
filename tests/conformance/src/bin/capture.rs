@@ -53,7 +53,10 @@ fn capture_synthesised(case: &Case) -> Result<()> {
         anyhow::bail!("{} is synthesised but has no `request`", case.method);
     };
     let path = request_path(&case.method);
-    std::fs::create_dir_all(path.parent().expect("fixture parent"))?;
+    std::fs::create_dir_all(
+        path.parent()
+            .context("fixture path has a parent directory")?,
+    )?;
     write_json(&path, &canonical(request))?;
     println!(
         "{:<44} {:>4} {:>3} synthesised -> {}",
@@ -101,7 +104,10 @@ fn capture_cli(case: &Case, failures: &mut Vec<String>) -> Result<()> {
     normaliser.request(&mut request);
 
     let path = request_path(&case.method);
-    std::fs::create_dir_all(path.parent().expect("fixture parent"))?;
+    std::fs::create_dir_all(
+        path.parent()
+            .context("fixture path has a parent directory")?,
+    )?;
     write_json(&path, &canonical(&request))?;
 
     // Mirror the scripted answer for this method next to the request so the

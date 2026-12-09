@@ -1,0 +1,54 @@
+//! Random runtime identity and auth token.
+
+use anyhow::{Context, Result};
+
+/// A fresh runtime id, `rt-` plus 16 random bytes as hex.
+pub fn runtime_id() -> Result<String> {
+    Ok(format!("rt-{}", random_hex(16)?))
+}
+
+/// A fresh auth token: 32 random bytes as hex.
+pub fn auth_token() -> Result<String> {
+    random_hex(32)
+}
+
+fn random_hex(bytes: usize) -> Result<String> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer).context("gather entropy for the runtime identity")?;
+    Ok(to_hex(&buffer))
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_have_the_expected_shape() -> Result<()> {
+        let id = runtime_id()?;
+        assert!(id.starts_with("rt-"));
+        assert_eq!(id.len(), 3 + 32);
+        assert!(id[3..].bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let token = auth_token()?;
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        Ok(())
+    }
+
+    #[test]
+    fn two_runs_do_not_share_an_identity() -> Result<()> {
+        assert_ne!(runtime_id()?, runtime_id()?);
+        assert_ne!(auth_token()?, auth_token()?);
+        Ok(())
+    }
+}

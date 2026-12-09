@@ -1,0 +1,16 @@
+[package]
+name = "orca-ptyd"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "PTY daemon for the orca-rs runtime (skeleton; OR-03 fills it in)"
+
+[lib]
+name = "orca_ptyd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "orca-ptyd"
+path = "src/bin/orca-ptyd.rs"

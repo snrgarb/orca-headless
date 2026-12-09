@@ -178,7 +178,7 @@ impl StubRuntime {
 
     /// Requests the CLI has sent so far, oldest first.
     pub fn recorded(&self) -> Vec<RecordedRequest> {
-        self.shared.recorded.lock().expect("stub lock").clone()
+        lock(&self.shared.recorded).clone()
     }
 }
 
@@ -253,14 +253,10 @@ fn serve_connection(stream: UnixStream, shared: &Shared) {
             }
         }
 
-        shared
-            .recorded
-            .lock()
-            .expect("stub lock")
-            .push(RecordedRequest {
-                method: method.clone(),
-                frame: frame.clone(),
-            });
+        lock(&shared.recorded).push(RecordedRequest {
+            method: method.clone(),
+            frame: frame.clone(),
+        });
 
         let reply = match shared.script.get(&method) {
             Some(body) => body_frame(shared, &method, &id, body),
@@ -303,6 +299,13 @@ fn error_frame(shared: &Shared, id: &str, code: &str, message: &str) -> Value {
         "error": { "code": code, "message": message },
         "_meta": { "runtimeId": shared.runtime_id }
     })
+}
+
+/// Lock a mutex, recovering the data if a previous holder panicked.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn write_frame(writer: &mut UnixStream, frame: &Value) -> std::io::Result<()> {

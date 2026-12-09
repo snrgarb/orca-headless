@@ -1,16 +1,25 @@
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-/// The default Node binary bundled with the installed Orca runtime.
+/// Fallback Node binary bundled with the installed Orca runtime.
+///
+/// `CliPaths::discover` prefers the path parsed from the `orca` wrapper so a
+/// Node upgrade does not silently break the harness; this constant is only used
+/// when the wrapper cannot be read.
 pub const DEFAULT_NODE: &str =
     "/opt/orca-server/runtimes/node-e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb/bin/node";
-/// The default CLI bundle shipped with Orca 1.4.279.
+/// Fallback CLI bundle shipped with Orca 1.4.279.
 pub const DEFAULT_CLI_JS: &str = "/opt/orca-server/orcad/out/cli/index.js";
+
+/// The wrapper whose text names the live Node and CLI paths.
+const WRAPPER_RELATIVE: &str = ".config/orca/cli/bin/orca";
 
 /// Paths to the stock Orca CLI entry points.
 ///
 /// The `orca` wrapper on `PATH` hardcodes the live `ORCA_USER_DATA_PATH`, so the
 /// harness never calls it: it invokes the bundle directly with a Node binary of
-/// its own choosing.
+/// its own choosing. The wrapper is read (never executed) only to learn the
+/// current Node path and CLI bundle.
 #[derive(Debug, Clone)]
 pub struct CliPaths {
     pub node: PathBuf,
@@ -18,15 +27,19 @@ pub struct CliPaths {
 }
 
 impl CliPaths {
-    /// Read `ORCA_RS_CLI_NODE` / `ORCA_RS_CLI_JS`, falling back to the installed
-    /// Orca 1.4.279 bundle.
+    /// Read `ORCA_RS_CLI_NODE` / `ORCA_RS_CLI_JS`, then the paths named in the
+    /// installed `orca` wrapper, then the baked-in Orca 1.4.279 defaults.
     pub fn discover() -> Self {
-        Self {
-            node: std::env::var_os("ORCA_RS_CLI_NODE")
-                .map_or_else(|| PathBuf::from(DEFAULT_NODE), PathBuf::from),
-            js: std::env::var_os("ORCA_RS_CLI_JS")
-                .map_or_else(|| PathBuf::from(DEFAULT_CLI_JS), PathBuf::from),
-        }
+        let derived = derive_from_wrapper();
+        let node = std::env::var_os("ORCA_RS_CLI_NODE")
+            .map(PathBuf::from)
+            .or_else(|| derived.as_ref().map(|(node, _)| node.clone()))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_NODE));
+        let js = std::env::var_os("ORCA_RS_CLI_JS")
+            .map(PathBuf::from)
+            .or_else(|| derived.map(|(_, js)| js))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CLI_JS));
+        Self { node, js }
     }
 
     pub fn is_available(&self) -> bool {
@@ -43,20 +56,96 @@ impl CliPaths {
     }
 }
 
+/// Read the wrapper text without executing it. The wrapper's last command is
+/// `exec '<node>' '<js>' "$@"`.
+fn derive_from_wrapper() -> Option<(PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME")?;
+    let wrapper = PathBuf::from(home).join(WRAPPER_RELATIVE);
+    let text = std::fs::read_to_string(wrapper).ok()?;
+    parse_wrapper(&text)
+}
+
+fn parse_wrapper(text: &str) -> Option<(PathBuf, PathBuf)> {
+    let exec = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("exec "))?;
+    let words = shell_words(&exec["exec ".len()..]);
+    match words.as_slice() {
+        [node, js, ..] => Some((PathBuf::from(node), PathBuf::from(js))),
+        _ => None,
+    }
+}
+
+/// Split a shell line on whitespace, honouring single and double quotes. The
+/// wrapper only uses simple quoting; nothing here is ever executed.
+fn shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for character in input.chars() {
+        match character {
+            '\'' | '"' if quote == Some(character) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(character),
+            character if character.is_whitespace() && quote.is_none() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            character => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
 /// Build a `Command` for the CLI, clearing the environment first.
-pub(crate) fn command(cli: &CliPaths, data_dir: &Path, cwd: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new(&cli.node);
+pub(crate) fn command(cli: &CliPaths, data_dir: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(&cli.node);
     cmd.arg(&cli.js);
     cmd.current_dir(cwd);
+    apply_isolated_env(&mut cmd, data_dir);
+    cmd
+}
+
+/// Clear the environment and set exactly the variables a runtime or CLI child is
+/// allowed to see. Shared by the CLI command and `Harness::spawn_runtime`.
+pub(crate) fn apply_isolated_env(cmd: &mut Command, data_dir: &Path) {
     cmd.env_clear();
-    // Only these reach the child. `PATH` is deliberately minimal: the CLI is
-    // invoked through an absolute Node path and must not find helper binaries
-    // from the caller's shell.
+    // `PATH` is deliberately minimal: both children are invoked through
+    // absolute paths and must not find helper binaries from the caller's shell.
     cmd.env("PATH", "/usr/bin:/bin");
     cmd.env("HOME", data_dir);
     cmd.env("ORCA_USER_DATA_PATH", data_dir);
     cmd.env("XDG_CONFIG_HOME", data_dir.join("xdg"));
     cmd.env("XDG_RUNTIME_DIR", data_dir.join("xdg/run"));
     cmd.env("TMPDIR", data_dir.join("tmp"));
-    cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapper_parse_finds_node_and_cli() {
+        let text = "#!/usr/bin/env sh\nset -eu\nexport X=1\nexec '/opt/node/bin/node' '/opt/cli/index.js' \"$@\"\n";
+        let (node, js) = parse_wrapper(text).expect("wrapper parses");
+        assert_eq!(node, PathBuf::from("/opt/node/bin/node"));
+        assert_eq!(js, PathBuf::from("/opt/cli/index.js"));
+    }
+
+    #[test]
+    fn wrapper_parse_rejects_a_wrapper_without_exec() {
+        assert!(parse_wrapper("#!/bin/sh\necho hi\n").is_none());
+    }
+
+    #[test]
+    fn quoted_words_are_split_correctly() {
+        assert_eq!(
+            shell_words("'/a b/node' \"/c d/index.js\" \"$@\""),
+            vec!["/a b/node", "/c d/index.js", "$@"]
+        );
+    }
 }

@@ -1,0 +1,24 @@
+[package]
+name = "orca-rs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The orca-rs runtime CLI"
+
+[[bin]]
+name = "orca-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+orca-runtime = { path = "../orca-runtime" }
+tokio.workspace = true
+
+[dev-dependencies]
+nix = { version = "0.32", features = ["signal", "process"] }
+orca-conformance = { path = "../../tests/conformance" }
+orca-proto = { path = "../orca-proto" }
+serde_json.workspace = true
+tempfile.workspace = true

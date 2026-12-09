@@ -1,0 +1,24 @@
+[package]
+name = "orca-runtime"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Tokio unix-socket runtime for the stock Orca CLI"
+
+[dependencies]
+anyhow.workspace = true
+getrandom.workspace = true
+orca-proto = { path = "../orca-proto" }
+orca-store = { path = "../orca-store" }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
