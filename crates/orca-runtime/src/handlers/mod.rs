@@ -13,6 +13,8 @@ pub mod params;
 pub mod repo;
 pub mod selectors;
 pub mod status;
+pub mod terminal;
+pub mod terminal_daemon;
 pub mod worktree;
 
 /// Register an async method that receives a clone of the handler context.

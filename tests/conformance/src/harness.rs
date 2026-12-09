@@ -78,7 +78,21 @@ impl Harness {
     /// waits until `orca-runtime.json` appears and its socket accepts a
     /// connection.
     pub fn spawn_runtime(&mut self, command: &mut Command) -> Result<&mut Self> {
+        self.spawn_runtime_with_env(command, &[])
+    }
+
+    /// [`Harness::spawn_runtime`] with extra environment variables set after the
+    /// isolated environment, so a test can point the runtime at a binary it
+    /// knows (`ORCA_PTYD_BIN`) without undoing the isolation.
+    pub fn spawn_runtime_with_env(
+        &mut self,
+        command: &mut Command,
+        env: &[(String, String)],
+    ) -> Result<&mut Self> {
         cli::apply_isolated_env(command, self.data.path());
+        for (key, value) in env {
+            command.env(key, value);
+        }
         command.current_dir(&self.cwd);
         let child = command
             .spawn()
@@ -95,6 +109,26 @@ impl Harness {
     pub fn stop_runtime(&mut self) {
         if let Runtime::Child(child) = &mut self.runtime {
             let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.runtime = Runtime::None;
+    }
+
+    /// The runtime child's pid, when a real runtime is running.
+    pub fn runtime_pid(&self) -> Option<u32> {
+        match &self.runtime {
+            Runtime::Child(child) => Some(child.id()),
+            _ => None,
+        }
+    }
+
+    /// Wait for a runtime that was signalled to exit, then forget it.
+    ///
+    /// [`Harness::stop_runtime`] kills and reaps; this is for tests that send
+    /// their own signal (SIGTERM, SIGKILL) and need the process reaped before
+    /// the replacement starts, so no zombie is left behind.
+    pub fn wait_runtime(&mut self) {
+        if let Runtime::Child(child) = &mut self.runtime {
             let _ = child.wait();
         }
         self.runtime = Runtime::None;

@@ -216,9 +216,12 @@ impl Pty {
         if self.has_exited() {
             bail!("PTY {} has exited", self.id);
         }
+        // One deadline per call, taken before the lock: a write that has to
+        // wait behind other writers must not get a fresh five seconds for each
+        // one of them in turn.
+        let deadline = Instant::now() + WRITE_TIMEOUT;
         let mut master = lock(&self.master);
         let mut remaining = data;
-        let deadline = Instant::now() + WRITE_TIMEOUT;
         while !remaining.is_empty() {
             match master.write(remaining) {
                 Ok(0) => bail!("PTY {} closed for writing", self.id),

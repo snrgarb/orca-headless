@@ -1,0 +1,1270 @@
+//! The `terminal.*` method family.
+//!
+//! A terminal is a durable row — the stable `term_<uuid>` handle the CLI uses,
+//! its worktree and its titles — plus a PTY owned by `orca-ptyd`. The daemon
+//! outlives the runtime, so the row is what lets a restarted runtime reattach to
+//! the same child instead of spawning a new one.
+//!
+//! Output is read from the daemon's scrollback ring by byte offset. The CLI's
+//! cursor is opaque, so it is simply the PTY's byte offset: a read from a cursor
+//! returns only the bytes produced after it, and a cursor older than the
+//! retained ring is reported as truncated instead of silently restarting.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use orca_proto::{codes, RpcError};
+use orca_ptyd::client::{Client, RpcError as PtyRpcError};
+use orca_ptyd::protocol::{EventFrame, ExitStatus};
+use orca_ptyd::{codec, CreateParams};
+use orca_store::rusqlite::Connection;
+use orca_store::terminals::{self, NewTerminal, TerminalRow};
+use orca_store::worktrees::{self, WorktreeRow};
+use serde_json::{json, Value};
+
+use crate::handlers::{new_id, open_store, params, register_async, selectors};
+use crate::registry::{HandlerContext, Registry};
+use crate::{ids, time};
+
+/// Lines a read returns when the caller does not ask for a count.
+const DEFAULT_READ_LINES: usize = 120;
+/// Most lines one read will return, however large `limit` is.
+const MAX_READ_LINES: usize = 5_000;
+/// Bytes of raw output one read will return before it stops at a line boundary.
+const MAX_READ_BYTES: usize = 1024 * 1024;
+/// `terminal.wait` never blocks longer than this, even when asked to: the CLI
+/// gives up after 300 s, so replying just inside that is better than a dropped
+/// request.
+const MAX_WAIT: Duration = Duration::from_millis(295_000);
+/// Characters of the most recent output line shown as a list preview.
+const PREVIEW_CHARS: usize = 200;
+
+/// Register every `terminal.*` method.
+pub fn register(registry: &mut Registry, context: &HandlerContext) {
+    register_async(registry, "terminal.create", context, create);
+    register_async(registry, "terminal.list", context, list);
+    register_async(registry, "terminal.show", context, show);
+    register_async(registry, "terminal.read", context, read);
+    register_async(registry, "terminal.send", context, send);
+    register_async(registry, "terminal.wait", context, wait);
+    register_async(registry, "terminal.close", context, close);
+    register_async(registry, "terminal.stop", context, stop);
+    register_async(registry, "terminal.closeAll", context, close_all);
+    register_async(registry, "terminal.rename", context, rename);
+    register_async(registry, "terminal.setPaneTitle", context, set_pane_title);
+    register_async(registry, "terminal.resolveActive", context, resolve_active);
+    register_async(
+        registry,
+        "terminal.resolveIdentity",
+        context,
+        resolve_identity,
+    );
+    register_async(registry, "terminal.resolvePane", context, resolve_pane);
+    super::terminal_daemon::register(registry, context);
+}
+
+// ---------------------------------------------------------------------------
+// Daemon and store plumbing
+// ---------------------------------------------------------------------------
+
+/// Attach to the data folder's daemon, spawning it if this is the first call.
+async fn client(context: &HandlerContext) -> Result<Client, RpcError> {
+    Client::connect_or_spawn(&context.data_dir)
+        .await
+        .map_err(|error| pty_unavailable(&error))
+}
+
+fn pty_unavailable(error: &anyhow::Error) -> RpcError {
+    RpcError::new(
+        codes::INTERNAL_ERROR,
+        format!("could not reach the terminal daemon: {error}"),
+    )
+}
+
+/// Map a daemon error onto the runtime's error vocabulary. A PTY the daemon
+/// does not know is `terminal_gone`, which the CLI already understands.
+fn pty_error(error: anyhow::Error) -> RpcError {
+    match error.downcast_ref::<PtyRpcError>() {
+        Some(rpc) => RpcError::new(pty_code(&rpc.code), rpc.message.clone()),
+        None => pty_unavailable(&error),
+    }
+}
+
+fn pty_code(code: &str) -> &'static str {
+    match code {
+        "not_found" => "terminal_gone",
+        "pty_exited" => "terminal_exited",
+        "unauthorized" => codes::UNAUTHORIZED,
+        "version_mismatch" => codes::INTERNAL_ERROR,
+        _ => codes::INTERNAL_ERROR,
+    }
+}
+
+fn pty_is_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<PtyRpcError>()
+        .is_some_and(|rpc| rpc.code == "not_found")
+}
+
+fn not_found(handle: &str) -> RpcError {
+    RpcError::new(
+        "terminal_not_found",
+        format!("No terminal matched {handle:?}"),
+    )
+}
+
+/// Resolve a terminal selector. The CLI passes the raw handle; `handle:`/`id:`
+/// prefixes are accepted too so a selector never has to be special-cased.
+fn find_terminal(connection: &Connection, selector: &str) -> Result<TerminalRow, RpcError> {
+    let handle = selector
+        .strip_prefix("handle:")
+        .or_else(|| selector.strip_prefix("id:"))
+        .unwrap_or(selector);
+    terminals::find(connection, handle)
+        .map_err(selectors::store_error)?
+        .ok_or_else(|| not_found(selector))
+}
+
+/// Resolve the worktree a terminal belongs to. `current`/`active` are only
+/// meaningful with a directory, which these wire params do not carry; the CLI
+/// resolves them before calling, and the stored active flag is the fallback.
+fn resolve_worktree(connection: &Connection, selector: &str) -> Result<WorktreeRow, RpcError> {
+    if selector != "active" && selector != "current" {
+        return selectors::worktree(connection, selector, None);
+    }
+    let rows = worktrees::list(connection, None).map_err(selectors::store_error)?;
+    let mut active = rows.into_iter().filter(|row| row.active);
+    match (active.next(), active.next()) {
+        (Some(row), None) => Ok(row),
+        _ => Err(RpcError::new(
+            codes::SELECTOR_NOT_FOUND,
+            format!(
+                "No single worktree is marked active; pass {selector:?} with a concrete selector"
+            ),
+        )),
+    }
+}
+
+fn now() -> i64 {
+    time::now_millis()
+}
+
+// ---------------------------------------------------------------------------
+// Observation
+// ---------------------------------------------------------------------------
+
+/// What the daemon says about a terminal's PTY.
+enum Observation {
+    /// The PTY exists; `bytes` is the retained scrollback, `cursor` the offset
+    /// just past the last byte produced.
+    Pty {
+        cursor: u64,
+        bytes: Vec<u8>,
+        exited: bool,
+        exit: Option<ExitStatus>,
+    },
+    /// The row names a PTY the daemon does not have (a daemon restart).
+    Missing,
+}
+
+impl Observation {
+    fn exited(&self) -> bool {
+        match self {
+            Self::Pty { exited, .. } => *exited,
+            Self::Missing => true,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Pty { bytes, .. } => bytes,
+            Self::Missing => &[],
+        }
+    }
+
+    fn cursor(&self) -> u64 {
+        match self {
+            Self::Pty { cursor, .. } => *cursor,
+            Self::Missing => 0,
+        }
+    }
+
+    fn status(&self) -> &'static str {
+        if self.exited() {
+            "exited"
+        } else {
+            "running"
+        }
+    }
+}
+
+async fn observe(client: &Client, row: &TerminalRow) -> Result<Observation, RpcError> {
+    let Some(pty_id) = row.pty_id.as_deref() else {
+        return Ok(Observation::Missing);
+    };
+    match client.snapshot(pty_id).await {
+        Ok(snapshot) => {
+            let bytes = codec::decode(&snapshot.data).map_err(|error| {
+                RpcError::new(
+                    codes::INTERNAL_ERROR,
+                    format!("terminal daemon returned undecodable scrollback: {error}"),
+                )
+            })?;
+            Ok(Observation::Pty {
+                cursor: snapshot.cursor,
+                bytes,
+                exited: snapshot.exited,
+                exit: snapshot.exit_status,
+            })
+        }
+        Err(error) if pty_is_missing(&error) => Ok(Observation::Missing),
+        Err(error) => Err(pty_error(error)),
+    }
+}
+
+/// Bring the stored row in line with what the daemon just said, then return it.
+fn record_observation(
+    connection: &Connection,
+    row: &TerminalRow,
+    observation: &Observation,
+) -> Result<TerminalRow, RpcError> {
+    match observation {
+        Observation::Missing => {
+            if row.pty_id.is_some() {
+                terminals::forget_pty(connection, &row.handle, now())
+                    .map_err(selectors::store_error)?;
+            }
+        }
+        Observation::Pty { exit, exited, .. } => {
+            let status = if *exited { "exited" } else { "running" };
+            if row.status != status {
+                let (code, signal) = exit
+                    .map(|status| (status.code, status.signal))
+                    .unwrap_or((None, None));
+                terminals::set_exit(connection, &row.handle, status, code, signal, now())
+                    .map_err(selectors::store_error)?;
+            }
+        }
+    }
+    terminals::find(connection, &row.handle)
+        .map_err(selectors::store_error)?
+        .ok_or_else(|| not_found(&row.handle))
+}
+
+fn exit_code(status: ExitStatus) -> Option<i32> {
+    status
+        .code
+        .or_else(|| status.signal.map(|signal| 128 + signal))
+}
+
+// ---------------------------------------------------------------------------
+// create
+// ---------------------------------------------------------------------------
+
+async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let worktree_selector = params::required_str(&params, "worktree")?;
+    let command = params::optional_str(&params, "command")?;
+    if let Some(shell) = params::optional_str(&params, "shell")? {
+        return Err(RpcError::new(
+            codes::INVALID_ARGUMENT,
+            format!(
+                "This host does not support terminal shell selection (requested {shell:?}); \
+                 it runs the login shell. Omit --shell."
+            ),
+        ));
+    }
+    let title = params::optional_str(&params, "title")?;
+
+    let (worktree, handle, pane_key) = {
+        let store = open_store(&context)?;
+        let connection = store.connection();
+        let worktree = resolve_worktree(connection, &worktree_selector)?;
+        let handle = new_id(ids::terminal_handle())?;
+        let pane_key = new_id(ids::pane_key())?;
+        terminals::insert(
+            connection,
+            &NewTerminal {
+                handle: &handle,
+                worktree_id: Some(&worktree.id),
+                pane_key: &pane_key,
+                title: title.as_deref(),
+                created_at: now(),
+            },
+        )
+        .map_err(selectors::store_error)?;
+        (worktree, handle, pane_key)
+    };
+
+    let daemon = client(&context).await?;
+    let created = daemon
+        .create(create_params(&context, &worktree, &handle, &pane_key))
+        .await;
+    let created = match created {
+        Ok(created) => created,
+        Err(error) => {
+            // A failed spawn must not leave a handle behind that can never run.
+            let store = open_store(&context)?;
+            let _ = terminals::delete(store.connection(), &handle);
+            return Err(pty_error(error));
+        }
+    };
+    {
+        let store = open_store(&context)?;
+        terminals::set_pty(
+            store.connection(),
+            &handle,
+            &created.pty_id,
+            created.pid,
+            now(),
+        )
+        .map_err(selectors::store_error)?;
+    }
+
+    let mut warning = None;
+    if let Some(command) = command {
+        let mut line = command;
+        line.push('\n');
+        if let Err(error) = daemon.write(&created.pty_id, line.as_bytes()).await {
+            warning = Some(format!("the command could not be written: {error}"));
+        }
+    }
+
+    let mut terminal = json!({
+        "handle": handle,
+        "pid": created.pid,
+        "ptyId": created.pty_id,
+    });
+    if let Some(title) = title {
+        terminal["title"] = json!(title);
+    }
+    if let Some(warning) = warning {
+        terminal["warning"] = json!(warning);
+    }
+    Ok(json!({ "terminal": terminal }))
+}
+
+/// The PTY a new terminal runs: the login shell, in the worktree, with the
+/// environment a CLI run inside it needs to resolve `current`/`active`.
+fn create_params(
+    context: &HandlerContext,
+    worktree: &WorktreeRow,
+    handle: &str,
+    pane_key: &str,
+) -> CreateParams {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_owned());
+    let mut params = CreateParams::new(vec![shell]);
+    params.cwd = Some(worktree.path.clone());
+    let mut env = BTreeMap::new();
+    env.insert("ORCA_TERMINAL_HANDLE".to_owned(), handle.to_owned());
+    env.insert("ORCA_PANE_KEY".to_owned(), pane_key.to_owned());
+    env.insert("ORCA_WORKTREE_ID".to_owned(), worktree.id.clone());
+    env.insert("ORCA_WORKSPACE_ID".to_owned(), worktree.id.clone());
+    env.insert("ORCA_WORKTREE_PATH".to_owned(), worktree.path.clone());
+    env.insert(
+        "ORCA_USER_DATA_PATH".to_owned(),
+        context.data_dir.display().to_string(),
+    );
+    env.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    params.env = env;
+    params
+}
+
+// ---------------------------------------------------------------------------
+// list / show
+// ---------------------------------------------------------------------------
+
+async fn list(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let limit = params::optional_u64(&params, "limit")?;
+    let include_layouts = params::bool_or(&params, "includeVisualLayouts", false)?;
+    let worktree_selector = params::optional_str(&params, "worktree")?;
+
+    let (rows, paths) = {
+        let store = open_store(&context)?;
+        let connection = store.connection();
+        let worktree = match &worktree_selector {
+            Some(selector) => Some(resolve_worktree(connection, selector)?),
+            None => None,
+        };
+        let rows = terminals::list(connection, worktree.as_ref().map(|row| row.id.as_str()))
+            .map_err(selectors::store_error)?;
+        let paths = paths_by_worktree(connection)?;
+        (rows, paths)
+    };
+    let total = rows.len();
+
+    let daemon = client(&context).await?;
+    let known = daemon
+        .list()
+        .await
+        .map_err(pty_error)?
+        .into_iter()
+        .map(|info| (info.pty_id.clone(), info))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    let mut terminals = Vec::with_capacity(rows.len());
+    for row in rows.iter().take(limit.unwrap_or(u64::MAX) as usize) {
+        let pty = row.pty_id.as_deref().and_then(|pty_id| known.get(pty_id));
+        let preview = match (pty.is_some(), row.pty_id.as_deref()) {
+            (true, Some(pty_id)) => match daemon.snapshot(pty_id).await {
+                Ok(snapshot) => codec::decode(&snapshot.data)
+                    .ok()
+                    .and_then(|bytes| preview(&bytes)),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        terminals.push(terminal_summary(
+            row,
+            &paths,
+            pty.map(|info| !info.exited),
+            preview,
+        ));
+    }
+
+    let mut result = json!({
+        "terminals": terminals,
+        "totalCount": total,
+        "truncated": total > terminals.len(),
+        "hostScope": { "hostIds": ["local"], "omittedHostIds": [] },
+    });
+    if include_layouts {
+        // Headless hosts have no visual layout; an empty list is the honest
+        // answer the CLI already renders as no layout.
+        result["visualLayouts"] = json!([]);
+    }
+    Ok(result)
+}
+
+/// One terminal as `terminal.list` reports it.
+fn terminal_summary(
+    row: &TerminalRow,
+    paths: &std::collections::HashMap<String, String>,
+    live: Option<bool>,
+    preview: Option<String>,
+) -> Value {
+    let connected = live.unwrap_or(false);
+    json!({
+        "handle": row.handle,
+        "title": row.title,
+        "paneTitle": row.pane_title,
+        "connected": connected,
+        "orphaned": row.pty_id.is_some() && live.is_none(),
+        "executionHostId": "local",
+        "worktreeId": row.worktree_id,
+        "worktreePath": row.worktree_id.as_deref().and_then(|id| paths.get(id)),
+        "status": if connected { "running" } else { "exited" },
+        "preview": preview,
+    })
+}
+
+fn paths_by_worktree(
+    connection: &Connection,
+) -> Result<std::collections::HashMap<String, String>, RpcError> {
+    let rows = worktrees::list(connection, None).map_err(selectors::store_error)?;
+    Ok(rows.into_iter().map(|row| (row.id, row.path)).collect())
+}
+
+async fn show(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "terminal")?;
+
+    let row = {
+        let store = open_store(&context)?;
+        find_terminal(store.connection(), &selector)?
+    };
+    let daemon = client(&context).await?;
+    let observation = observe(&daemon, &row).await?;
+    let row = {
+        let store = open_store(&context)?;
+        record_observation(store.connection(), &row, &observation)?
+    };
+    let (worktree_path, branch) = {
+        let store = open_store(&context)?;
+        match row.worktree_id.as_deref() {
+            Some(id) => match worktrees::find_by_id(store.connection(), id)
+                .map_err(selectors::store_error)?
+            {
+                Some(worktree) => (Some(worktree.path), Some(worktree.branch)),
+                None => (None, None),
+            },
+            None => (None, None),
+        }
+    };
+    let connected = !observation.exited();
+    Ok(json!({
+        "terminal": {
+            "handle": row.handle,
+            "title": row.title,
+            "paneTitle": row.pane_title,
+            "worktreeId": row.worktree_id,
+            "worktreePath": worktree_path,
+            "branch": branch,
+            "leafId": row.handle,
+            "tabId": row.handle,
+            "ptyId": row.pty_id,
+            "pid": row.child_pid,
+            "orphaned": row.pty_id.is_some() && matches!(observation, Observation::Missing),
+            "connected": connected,
+            "writable": connected,
+            "status": observation.status(),
+            "agentWait": Value::Null,
+            "preview": preview(observation.bytes()),
+        }
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// read
+// ---------------------------------------------------------------------------
+
+async fn read(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "terminal")?;
+    let cursor = params::optional_u64(&params, "cursor")?;
+    let screen = params::bool_or(&params, "screen", false)?;
+    let limit = params::optional_u64(&params, "limit")?
+        .map(|limit| limit.clamp(1, MAX_READ_LINES as u64) as usize)
+        .unwrap_or(DEFAULT_READ_LINES);
+
+    let row = {
+        let store = open_store(&context)?;
+        find_terminal(store.connection(), &selector)?
+    };
+    let daemon = client(&context).await?;
+    let observation = observe(&daemon, &row).await?;
+    let row = {
+        let store = open_store(&context)?;
+        record_observation(store.connection(), &row, &observation)?
+    };
+
+    let page = read_page(
+        observation.bytes(),
+        observation.cursor(),
+        cursor,
+        limit,
+        screen,
+    );
+    let mut text = page.lines.join("\n");
+    if page.trailing_newline && !page.lines.is_empty() {
+        text.push('\n');
+    }
+    Ok(json!({
+        // The `terminal` object is what the CLI's human-readable renderer
+        // reads; `cursor`/`output` are the documented top-level shape.
+        "cursor": page.next,
+        "output": text,
+        "terminal": {
+            "handle": row.handle,
+            "status": observation.status(),
+            "source": if screen { "screen-unavailable" } else { "stream" },
+            "tail": page.lines,
+            "truncated": page.truncated,
+            "limited": page.limited,
+            "oldestCursor": page.oldest.to_string(),
+            "nextCursor": page.next.to_string(),
+            "latestCursor": page.latest.to_string(),
+            "returnedLineCount": page.lines.len(),
+        }
+    }))
+}
+
+struct ReadPage {
+    lines: Vec<String>,
+    next: u64,
+    oldest: u64,
+    latest: u64,
+    truncated: bool,
+    limited: bool,
+    trailing_newline: bool,
+}
+
+/// Turn a snapshot into the lines a cursor read returns.
+///
+/// A cursor read pages *forward* from the cursor, which is what makes two reads
+/// with the cursor from the first return only new output. A read without a
+/// cursor returns the last `limit` lines, so a caller sees recent output first.
+fn read_page(
+    bytes: &[u8],
+    latest: u64,
+    cursor: Option<u64>,
+    limit: usize,
+    screen: bool,
+) -> ReadPage {
+    let oldest = latest.saturating_sub(bytes.len() as u64);
+    let spans = line_spans(bytes);
+    let mut truncated = false;
+    let mut limited = false;
+    let mut selected = Vec::new();
+
+    let (next, trailing_newline) = match cursor {
+        Some(cursor) if !screen => {
+            truncated = cursor < oldest;
+            let cursor = cursor.clamp(oldest, latest);
+            // Resume *inside* the line that spans the cursor: the bytes before
+            // it were already returned, so a byte-accurate cursor never repeats
+            // them. When the cursor sits on a line boundary, this is a no-op.
+            let begin = spans
+                .iter()
+                .position(|span| oldest + span.end as u64 >= cursor && span.end > 0)
+                .unwrap_or(spans.len());
+            let mut used = 0usize;
+            for (index, span) in spans.iter().enumerate().skip(begin) {
+                if selected.len() >= limit || used + span.byte_len() > MAX_READ_BYTES {
+                    limited = true;
+                    break;
+                }
+                let skip = if index == begin {
+                    (cursor.saturating_sub(oldest + span.start as u64)) as usize
+                } else {
+                    0
+                };
+                if skip >= span.end - span.start && !span.has_newline {
+                    continue;
+                }
+                used += span.byte_len();
+                selected.push((index, *span, skip.min(span.end - span.start)));
+            }
+            let next = selected
+                .last()
+                .map(|(index, span, _)| span_end(oldest, *index, *span))
+                .unwrap_or(cursor);
+            let trailing_newline = selected.last().is_some_and(|(_, span, _)| span.has_newline);
+            (next, trailing_newline)
+        }
+        _ => {
+            let begin = spans.len().saturating_sub(limit);
+            limited = spans.len() > limit;
+            let mut used = 0usize;
+            for (index, span) in spans.iter().enumerate().skip(begin) {
+                if used + span.byte_len() > MAX_READ_BYTES {
+                    limited = true;
+                    break;
+                }
+                used += span.byte_len();
+                selected.push((index, *span, 0));
+            }
+            (latest, bytes.last() == Some(&b'\n'))
+        }
+    };
+
+    let lines = selected
+        .iter()
+        .map(|(_, span, skip)| {
+            sanitize(&String::from_utf8_lossy(
+                &bytes[span.start + skip..span.end],
+            ))
+        })
+        .collect::<Vec<_>>();
+    ReadPage {
+        lines,
+        next,
+        oldest,
+        latest,
+        truncated,
+        limited,
+        trailing_newline,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LineSpan {
+    start: usize,
+    end: usize,
+    has_newline: bool,
+}
+
+impl LineSpan {
+    /// Bytes this line contributes, newline included, when reporting a cursor.
+    fn byte_len(&self) -> usize {
+        self.end - self.start + usize::from(self.has_newline)
+    }
+}
+
+fn line_spans(bytes: &[u8]) -> Vec<LineSpan> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            spans.push(LineSpan {
+                start,
+                end: index,
+                has_newline: true,
+            });
+            start = index + 1;
+        }
+    }
+    if start < bytes.len() {
+        spans.push(LineSpan {
+            start,
+            end: bytes.len(),
+            has_newline: false,
+        });
+    }
+    spans
+}
+
+fn span_end(oldest: u64, _index: usize, span: LineSpan) -> u64 {
+    oldest + span.end as u64 + u64::from(span.has_newline)
+}
+
+/// Strip terminal control sequences so accumulated output reads as text, the
+/// way the CLI documents `source: stream` reads. Carriage returns are kept:
+/// repainted progress lines then show as the stacked fragments they were.
+fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\u{1b}' => match chars.next() {
+                Some('[') => {
+                    // CSI: parameter/intermediate bytes, then a final byte.
+                    for candidate in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&candidate) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC: terminated by BEL or ST.
+                    while let Some(candidate) = chars.next() {
+                        if candidate == '\u{7}' {
+                            break;
+                        }
+                        if candidate == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // DCS/SOS/PM/APC are ST-terminated too.
+                Some('P') | Some('^') | Some('_') => {
+                    while let Some(candidate) = chars.next() {
+                        if candidate == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) | None => {}
+            },
+            '\u{8}' => {
+                out.pop();
+            }
+            '\r' => out.push('\r'),
+            control if (control as u32) < 0x20 && control != '\n' && control != '\t' => {}
+            printable => out.push(printable),
+        }
+    }
+    out.trim_end_matches('\r').to_owned()
+}
+
+fn preview(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text
+        .lines()
+        .rev()
+        .map(sanitize)
+        .find(|line| !line.trim().is_empty())?;
+    let trimmed = line.trim();
+    Some(trimmed.chars().take(PREVIEW_CHARS).collect())
+}
+
+// ---------------------------------------------------------------------------
+// send
+// ---------------------------------------------------------------------------
+
+async fn send(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "terminal")?;
+    let text = params::optional_str(&params, "text")?.unwrap_or_default();
+    let enter = params::bool_or(&params, "enter", false)?;
+    let interrupt = params::bool_or(&params, "interrupt", false)?;
+    if text.is_empty() && !enter && !interrupt {
+        return Err(params::invalid(
+            "text",
+            "is required unless enter or interrupt is set",
+        ));
+    }
+
+    let row = {
+        let store = open_store(&context)?;
+        find_terminal(store.connection(), &selector)?
+    };
+
+    let mut payload = Vec::new();
+    if interrupt {
+        payload.push(0x03); // Ctrl-C reaches the foreground process.
+    }
+    payload.extend_from_slice(text.as_bytes());
+    if enter {
+        payload.push(b'\n');
+    }
+    let bytes_written = payload.len();
+
+    let daemon = client(&context).await?;
+    let Some(pty_id) = row.pty_id.as_deref() else {
+        return Ok(refused(&row.handle, "the terminal has exited"));
+    };
+    match daemon.write(pty_id, &payload).await {
+        Ok(()) => Ok(json!({
+            "send": {
+                "accepted": true,
+                "handle": row.handle,
+                "bytesWritten": bytes_written,
+            }
+        })),
+        Err(error) if pty_is_missing(&error) || is_pty_exited(&error) => {
+            Ok(refused(&row.handle, "the terminal has exited"))
+        }
+        Err(error) => Ok(refused(&row.handle, &pty_error(error).message)),
+    }
+}
+
+fn is_pty_exited(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<PtyRpcError>()
+        .is_some_and(|rpc| rpc.code == "pty_exited")
+}
+
+fn refused(handle: &str, reason: &str) -> Value {
+    json!({
+        "send": {
+            "accepted": false,
+            "handle": handle,
+            "refusedReason": reason,
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// wait
+// ---------------------------------------------------------------------------
+
+enum WaitOutcome {
+    Exited(Option<i32>),
+    TimedOut,
+}
+
+async fn wait(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "terminal")?;
+    let condition = params::required_str(&params, "for")?;
+    let timeout_ms = params::optional_u64(&params, "timeoutMs")?.unwrap_or(295_000);
+    if condition == "tui-idle" {
+        return Err(RpcError::new(
+            codes::INVALID_ARGUMENT,
+            "terminal wait --for tui-idle is not supported by this headless host yet; \
+             use --for exit",
+        ));
+    }
+    if condition != "exit" {
+        return Err(params::invalid("for", "must be \"exit\" or \"tui-idle\""));
+    }
+
+    let row = {
+        let store = open_store(&context)?;
+        find_terminal(store.connection(), &selector)?
+    };
+    let timeout = Duration::from_millis(timeout_ms).min(MAX_WAIT);
+    let outcome = wait_for_exit(&context, &row, timeout).await?;
+
+    let (satisfied, status, code) = match outcome {
+        WaitOutcome::Exited(code) => (true, "exited", code),
+        WaitOutcome::TimedOut => (false, "running", None),
+    };
+    if satisfied {
+        let store = open_store(&context)?;
+        terminals::set_exit(store.connection(), &row.handle, "exited", code, None, now())
+            .map_err(selectors::store_error)?;
+    }
+    Ok(json!({
+        "wait": {
+            "condition": condition,
+            "handle": row.handle,
+            "satisfied": satisfied,
+            "status": status,
+            "exitCode": code,
+        }
+    }))
+}
+
+/// Wait for the child to exit, following the daemon's event stream and taking a
+/// fresh snapshot whenever continuity breaks. The runtime's server writes
+/// keepalive frames on its own while this future is pending.
+async fn wait_for_exit(
+    context: &HandlerContext,
+    row: &TerminalRow,
+    timeout: Duration,
+) -> Result<WaitOutcome, RpcError> {
+    if row.pty_id.is_none() {
+        return Ok(WaitOutcome::Exited(row.exit_code));
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let daemon = client(context).await?;
+    let Some(pty_id) = row.pty_id.as_deref() else {
+        return Ok(WaitOutcome::Exited(row.exit_code));
+    };
+    loop {
+        match daemon.snapshot(pty_id).await {
+            Ok(snapshot) if snapshot.exited => {
+                return Ok(WaitOutcome::Exited(
+                    snapshot.exit_status.and_then(exit_code),
+                ))
+            }
+            Ok(_) => {}
+            Err(error) if pty_is_missing(&error) => return Ok(WaitOutcome::Exited(None)),
+            Err(error) => return Err(pty_error(error)),
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(WaitOutcome::TimedOut);
+        }
+        let mut stream = match daemon.attach(pty_id).await {
+            Ok(stream) => stream,
+            Err(error) if pty_is_missing(&error) => return Ok(WaitOutcome::Exited(None)),
+            Err(error) => return Err(pty_error(error)),
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(WaitOutcome::TimedOut);
+            }
+            match tokio::time::timeout(remaining, stream.next()).await {
+                Err(_) => return Ok(WaitOutcome::TimedOut),
+                Ok(Some(EventFrame::Exit { status, .. })) => {
+                    return Ok(WaitOutcome::Exited(exit_code(status)))
+                }
+                // A gap or a closed stream only means this subscription cannot
+                // be trusted any further; the snapshot above is authoritative.
+                Ok(Some(EventFrame::Gap { .. })) | Ok(None) => break,
+                Ok(Some(EventFrame::Output { .. })) => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// close / stop / closeAll
+// ---------------------------------------------------------------------------
+
+/// Kill a terminal's child if it is live and drop its PTY record, so the
+/// daemon frees the scrollback too. Returns whether a live child was killed.
+async fn close_pty(daemon: &Client, row: &TerminalRow) -> Result<bool, RpcError> {
+    let Some(pty_id) = row.pty_id.as_deref() else {
+        return Ok(false);
+    };
+    let live = match daemon.snapshot(pty_id).await {
+        Ok(snapshot) => !snapshot.exited,
+        Err(error) if pty_is_missing(&error) => return Ok(false),
+        Err(error) => return Err(pty_error(error)),
+    };
+    if live {
+        match daemon.kill(pty_id).await {
+            Ok(()) => {}
+            Err(error) if pty_is_missing(&error) => return Ok(false),
+            Err(error) => return Err(pty_error(error)),
+        }
+    }
+    match daemon.reap(pty_id).await {
+        Ok(()) => {}
+        Err(error) if pty_is_missing(&error) => {}
+        Err(error) => return Err(pty_error(error)),
+    }
+    Ok(live)
+}
+
+async fn close(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "terminal")?;
+    let row = {
+        let store = open_store(&context)?;
+        find_terminal(store.connection(), &selector)?
+    };
+    let daemon = client(&context).await?;
+    let killed = close_pty(&daemon, &row).await?;
+    {
+        let store = open_store(&context)?;
+        terminals::delete(store.connection(), &row.handle).map_err(selectors::store_error)?;
+    }
+    Ok(json!({
+        "close": {
+            "closeMode": "terminal",
+            "handle": row.handle,
+            "ptyKilled": killed,
+        }
+    }))
+}
+
+async fn stop(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "worktree")?;
+    let rows = {
+        let store = open_store(&context)?;
+        let connection = store.connection();
+        let worktree = resolve_worktree(connection, &selector)?;
+        terminals::list(connection, Some(&worktree.id)).map_err(selectors::store_error)?
+    };
+    let daemon = client(&context).await?;
+    let mut stopped = 0u64;
+    for row in rows {
+        let Some(pty_id) = row.pty_id.as_deref() else {
+            continue;
+        };
+        match daemon.snapshot(pty_id).await {
+            Ok(snapshot) if snapshot.exited => continue,
+            Ok(_) => {}
+            Err(error) if pty_is_missing(&error) => {
+                forget_row(&context, &row.handle)?;
+                continue;
+            }
+            Err(error) => return Err(pty_error(error)),
+        }
+        match daemon.kill(pty_id).await {
+            Ok(()) => {}
+            Err(error) if pty_is_missing(&error) => {}
+            Err(error) => return Err(pty_error(error)),
+        }
+        stopped += 1;
+        let store = open_store(&context)?;
+        terminals::set_exit(store.connection(), &row.handle, "exited", None, None, now())
+            .map_err(selectors::store_error)?;
+    }
+    Ok(json!({ "stopped": stopped }))
+}
+
+async fn close_all(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "worktree")?;
+    let rows = {
+        let store = open_store(&context)?;
+        let connection = store.connection();
+        let worktree = resolve_worktree(connection, &selector)?;
+        terminals::list(connection, Some(&worktree.id)).map_err(selectors::store_error)?
+    };
+    let daemon = client(&context).await?;
+    let mut closed = 0u64;
+    let mut stopped = 0u64;
+    for row in rows {
+        if close_pty(&daemon, &row).await? {
+            stopped += 1;
+        }
+        let store = open_store(&context)?;
+        terminals::delete(store.connection(), &row.handle).map_err(selectors::store_error)?;
+        closed += 1;
+    }
+    Ok(json!({ "closed": closed, "stopped": stopped }))
+}
+
+/// Stop and forget every terminal of a worktree, for `worktree.rm`: a checkout
+/// that is going away must not leave children running under a deleted row.
+pub(crate) async fn forget_worktree(context: &HandlerContext, worktree_id: &str) {
+    let rows = match open_store(context) {
+        Ok(store) => match terminals::list(store.connection(), Some(worktree_id)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(?error, "could not list terminals for a removed worktree");
+                return;
+            }
+        },
+        Err(error) => {
+            tracing::warn!(?error, "could not open the store for a removed worktree");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        return;
+    }
+    // A missing daemon is fine: with it gone its children are gone too.
+    if let Ok(daemon) = Client::connect_or_spawn(&context.data_dir).await {
+        for row in &rows {
+            if let Err(error) = close_pty(&daemon, row).await {
+                tracing::warn!(handle = %row.handle, ?error, "could not stop a terminal");
+            }
+        }
+    }
+    if let Ok(store) = open_store(context) {
+        for row in &rows {
+            if let Err(error) = terminals::delete(store.connection(), &row.handle) {
+                tracing::warn!(handle = %row.handle, ?error, "could not forget a terminal");
+            }
+        }
+    }
+}
+
+fn forget_row(context: &HandlerContext, handle: &str) -> Result<(), RpcError> {
+    let store = open_store(context)?;
+    terminals::forget_pty(store.connection(), handle, now()).map_err(selectors::store_error)
+}
+
+// ---------------------------------------------------------------------------
+// rename / setPaneTitle
+// ---------------------------------------------------------------------------
+
+async fn rename(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "terminal")?;
+    let title = params::nullable_str(&params, "title")?;
+    let row = {
+        let store = open_store(&context)?;
+        let connection = store.connection();
+        let row = find_terminal(connection, &selector)?;
+        terminals::set_title(
+            connection,
+            &row.handle,
+            title.as_ref().and_then(Option::as_deref),
+            now(),
+        )
+        .map_err(selectors::store_error)?;
+        terminals::find(connection, &row.handle)
+            .map_err(selectors::store_error)?
+            .ok_or_else(|| not_found(&selector))?
+    };
+    Ok(json!({
+        "terminal": { "handle": row.handle, "title": row.title },
+        "rename": { "handle": row.handle, "title": row.title },
+    }))
+}
+
+async fn set_pane_title(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "terminal")?;
+    let title = params::nullable_str(&params, "title")?;
+    let row = {
+        let store = open_store(&context)?;
+        let connection = store.connection();
+        let row = find_terminal(connection, &selector)?;
+        terminals::set_pane_title(
+            connection,
+            &row.handle,
+            title.as_ref().and_then(Option::as_deref),
+            now(),
+        )
+        .map_err(selectors::store_error)?;
+        terminals::find(connection, &row.handle)
+            .map_err(selectors::store_error)?
+            .ok_or_else(|| not_found(&selector))?
+    };
+    Ok(json!({
+        "terminal": { "handle": row.handle, "paneTitle": row.pane_title },
+        "paneTitle": {
+            "handle": row.handle,
+            "leafId": row.handle,
+            "title": row.pane_title,
+        },
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// resolution
+// ---------------------------------------------------------------------------
+
+async fn resolve_active(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "worktree")?;
+    // `requireUnambiguous` exists because a desktop can have several panes
+    // focused in turn. Headless has no focus, so "active" is defined as the
+    // most recently created live terminal in the worktree, which is always
+    // unambiguous.
+    let _ = params::bool_or(&params, "requireUnambiguous", false)?;
+
+    let (worktree, rows) = {
+        let store = open_store(&context)?;
+        let connection = store.connection();
+        let worktree = resolve_worktree(connection, &selector)?;
+        let rows =
+            terminals::list(connection, Some(&worktree.id)).map_err(selectors::store_error)?;
+        (worktree, rows)
+    };
+    if rows.is_empty() {
+        return Err(no_active_terminal(&worktree));
+    }
+    // Check the daemon so a stale `running` row is not reported as active.
+    let live = {
+        let daemon = client(&context).await?;
+        let known = daemon
+            .list()
+            .await
+            .map_err(pty_error)?
+            .into_iter()
+            .filter(|info| !info.exited)
+            .map(|info| info.pty_id)
+            .collect::<std::collections::HashSet<_>>();
+        rows.iter()
+            .filter(|row| {
+                row.pty_id
+                    .as_deref()
+                    .is_some_and(|pty_id| known.contains(pty_id))
+            })
+            .max_by_key(|row| row.created_at)
+            .map(|row| row.handle.clone())
+    };
+    let handle = live.ok_or_else(|| no_active_terminal(&worktree))?;
+    Ok(json!({
+        "handle": handle,
+        "terminal": { "handle": handle, "worktreeId": worktree.id },
+    }))
+}
+
+fn no_active_terminal(worktree: &WorktreeRow) -> RpcError {
+    RpcError::new(
+        "no_active_terminal",
+        format!(
+            "No live terminal in worktree {:?} ({})",
+            worktree.name, worktree.id
+        ),
+    )
+}
+
+async fn resolve_identity(
+    context: HandlerContext,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let selector = params::required_str(&params, "terminal")?;
+    let row = {
+        let store = open_store(&context)?;
+        terminals::find(store.connection(), &selector).map_err(selectors::store_error)?
+    };
+    let Some(row) = row else {
+        return Ok(json!({ "identity": { "live": false, "handle": selector } }));
+    };
+    let live = match client(&context).await {
+        Ok(daemon) => match observe(&daemon, &row).await {
+            Ok(observation) => !observation.exited(),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+    Ok(json!({
+        "identity": {
+            "live": live,
+            "handle": row.handle,
+            "ptyId": row.pty_id,
+        }
+    }))
+}
+
+async fn resolve_pane(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let params = params::object(params)?;
+    let pane_key = params::required_str(&params, "paneKey")?;
+    let row = {
+        let store = open_store(&context)?;
+        terminals::find_by_pane_key(store.connection(), &pane_key)
+            .map_err(selectors::store_error)?
+    };
+    let row = row.ok_or_else(|| {
+        RpcError::new(
+            "terminal_not_found",
+            format!("No terminal has pane key {pane_key:?}"),
+        )
+    })?;
+    Ok(json!({
+        "handle": row.handle,
+        "terminal": { "handle": row.handle, "worktreeId": row.worktree_id },
+    }))
+}

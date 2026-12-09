@@ -24,6 +24,18 @@ pub fn repo_id() -> Result<String> {
     Ok(format!("repo-{}", random_hex(8)?))
 }
 
+/// A fresh terminal handle: `term_` plus 16 random bytes as hex. The shape the
+/// CLI fixtures use, and stable across runtime restarts because it is stored.
+pub fn terminal_handle() -> Result<String> {
+    Ok(format!("term_{}", random_hex(16)?))
+}
+
+/// A fresh pane key, injected as `ORCA_PANE_KEY` so a CLI run inside the
+/// terminal can resolve the pane it is in.
+pub fn pane_key() -> Result<String> {
+    Ok(format!("pane-{}", random_hex(12)?))
+}
+
 fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
     getrandom::fill(&mut buffer).context("gather entropy for the runtime identity")?;
@@ -43,6 +55,17 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_ids_have_the_expected_shape() -> Result<()> {
+        let handle = terminal_handle()?;
+        assert!(handle.starts_with("term_"));
+        assert_eq!(handle.len(), 5 + 32);
+        assert!(handle[5..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(handle, terminal_handle()?);
+        assert!(pane_key()?.starts_with("pane-"));
+        Ok(())
+    }
 
     #[test]
     fn ids_have_the_expected_shape() -> Result<()> {

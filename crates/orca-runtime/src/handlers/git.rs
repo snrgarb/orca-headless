@@ -115,12 +115,26 @@ pub async fn default_branch(repo: &Path) -> Result<String, RpcError> {
     Ok("main".to_owned())
 }
 
-/// True when `name` resolves to a commit in `repo`.
+/// True when `name` is an existing local branch in `repo`.
 ///
-/// `--end-of-options` keeps a name such as `--upload-pack=x` from being read as
-/// an option, so safety does not rest on validation alone.
+/// A branch, not just any rev: `HEAD`, a tag or a sha must not be treated as a
+/// branch name, or `git worktree add` would check the commit out detached while
+/// the store records the rev as the worktree's branch.
+///
+/// `--` keeps a name such as `--upload-pack=x` from being read as an option, and
+/// `refs/heads/` pins the lookup to local branches.
 pub async fn ref_exists(repo: &Path, name: &str) -> Result<bool, RpcError> {
-    commit_exists(repo, name).await
+    let output = run(vec![
+        "-C".into(),
+        repo.display().to_string(),
+        "show-ref".into(),
+        "--verify".into(),
+        "--quiet".into(),
+        "--".into(),
+        format!("refs/heads/{name}"),
+    ])
+    .await?;
+    Ok(output.success)
 }
 
 /// True when `rev` (a branch, tag, sha or rev expression) names a commit.
@@ -380,6 +394,39 @@ mod tests {
             ref_exists(&repo, "feat/t").await.expect("ref"),
             "removing a worktree keeps its branch"
         );
+    }
+
+    #[tokio::test]
+    async fn ref_exists_only_accepts_local_branches() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).expect("mkdir");
+        git(&["init", "-b", "main"], &repo);
+        git(&["commit", "--allow-empty", "-m", "init"], &repo);
+        git(&["branch", "existing"], &repo);
+        git(&["tag", "v1"], &repo);
+        let head = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_owned();
+
+        assert!(ref_exists(&repo, "main").await.expect("main"));
+        assert!(ref_exists(&repo, "existing").await.expect("existing"));
+        // A tag, `HEAD`, a sha or an option must not pass for a branch: the
+        // worktree create would check them out detached.
+        for not_a_branch in ["v1", "HEAD", head.as_str(), "--upload-pack=x"] {
+            assert!(
+                !ref_exists(&repo, not_a_branch).await.expect("ref"),
+                "{not_a_branch:?} is not a local branch"
+            );
+        }
     }
 
     #[tokio::test]

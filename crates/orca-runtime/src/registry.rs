@@ -41,12 +41,13 @@ impl Registry {
     }
 
     /// The registry for a freshly started runtime: every method OR-02
-    /// implements, plus the repo and worktree families.
+    /// implements, plus the repo, worktree and terminal families.
     pub fn with_builtin(context: &HandlerContext) -> Self {
         let mut registry = Self::new();
         registry.register("status.get", handlers::status::handler(context.clone()));
         handlers::repo::register(&mut registry, context);
         handlers::worktree::register(&mut registry, context);
+        handlers::terminal::register(&mut registry, context);
         registry
     }
 
@@ -106,7 +107,12 @@ mod tests {
         let registry = Registry::with_builtin(&context());
         assert!(registry.contains("repo.list"));
         assert!(registry.contains("worktree.list"));
-        assert!(!registry.contains("terminal.create"));
-        assert!(registry.call("terminal.create", None).is_none());
+        assert!(registry.contains("terminal.create"));
+        // Split and focus are deliberately not implemented: a headless host has
+        // no panes or focus to move, and pretending otherwise would hang the
+        // CLI waiting for the user.
+        assert!(!registry.contains("terminal.split"));
+        assert!(!registry.contains("terminal.focus"));
+        assert!(registry.call("terminal.focus", None).is_none());
     }
 }
