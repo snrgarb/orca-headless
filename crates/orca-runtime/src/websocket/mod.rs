@@ -45,12 +45,28 @@ pub const CLOSE_UNAUTHORIZED: u16 = 4001;
 pub const CLOSE_DECRYPT_FAILURES: u16 = 4003;
 /// How many decrypt/replay failures are tolerated before closing.
 pub const MAX_DECRYPT_FAILURES: u32 = 5;
-/// Cap on any frame received before the sealed `e2ee_auth` succeeds. tungstenite
-/// cannot change its message limits mid-stream, so the 4 MiB post-auth cap is
-/// set there and this stricter bound is enforced on the received message length.
+/// Cap on any frame received before the sealed `e2ee_auth` succeeds.
+///
+/// tungstenite 0.24's `WebSocketStream` exposes `get_config` but not
+/// `set_config` (the wrapped `WebSocket` is private), so the message limit
+/// cannot be raised after auth. The wire cap therefore stays at the post-auth
+/// `max_message_bytes` and this stricter bound is enforced on the received
+/// message length. Worst case while unauthenticated is one buffered message of
+/// `max_message_bytes` (4 MiB by default) per connection, bounded by
+/// `max_connections` (64 by default): 256 MiB, not unbounded.
 pub const PRE_AUTH_MAX_BYTES: usize = 16 * 1024;
 /// Default cap on concurrent WebSocket connections (pre-auth hardening).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// Concurrent refusal paths allowed at once. Refused peers never take a main
+/// permit, so a flood of them cannot starve a permitted client.
+pub const DEFAULT_REFUSED_CONNECTIONS: usize = 8;
+/// Budget for one refusal: the WebSocket upgrade plus the 4001 close.
+pub const REFUSED_TIMEOUT: Duration = Duration::from_secs(2);
+/// A send or close may not block a session (and thus its permit) forever.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default post-auth idle timeout: a session that sends nothing for this long
+/// is closed so it does not hold a permit forever.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The runtime's WebSocket settings.
 #[derive(Debug, Clone)]
@@ -58,6 +74,7 @@ pub struct WebSocketSettings {
     pub listen: SocketAddr,
     pub policy: SourcePolicy,
     pub handshake_timeout: Duration,
+    pub idle_timeout: Duration,
     pub max_message_bytes: usize,
     pub max_connections: usize,
 }
@@ -69,6 +86,7 @@ impl WebSocketSettings {
             listen,
             policy: SourcePolicy::default(),
             handshake_timeout: Duration::from_secs(12),
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_message_bytes: 4 * 1024 * 1024,
             max_connections: DEFAULT_MAX_CONNECTIONS,
         }
@@ -83,6 +101,7 @@ struct Shared {
     auth: Arc<dyn DeviceAuth>,
     policy: SourcePolicy,
     handshake_timeout: Duration,
+    idle_timeout: Duration,
     max_message_bytes: usize,
     max_connections: usize,
 }
@@ -110,6 +129,7 @@ impl WebSocketServer {
                 auth,
                 policy: settings.policy,
                 handshake_timeout: settings.handshake_timeout,
+                idle_timeout: settings.idle_timeout,
                 max_message_bytes: settings.max_message_bytes,
                 max_connections: settings.max_connections,
             }),
@@ -130,35 +150,23 @@ impl WebSocketServer {
         S: Future<Output = ()>,
     {
         tokio::pin!(shutdown);
-        // A hard cap on concurrent connections bounds the resources an
-        // unauthenticated peer can hold. `try_acquire` never queues: over the
-        // cap the connection is dropped immediately instead of waiting.
+        // Two separate budgets: a source the policy refuses never takes a main
+        // permit, so a flood of public peers cannot starve a permitted client.
+        // `try_acquire` never queues: over a budget the connection is dropped
+        // immediately instead of waiting.
         let permits = Arc::new(Semaphore::new(self.shared.max_connections));
+        let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
         loop {
             tokio::select! {
                 biased;
                 () = &mut shutdown => return Ok(()),
                 accepted = listener.accept() => match accepted {
                     Ok((stream, peer)) => {
-                        let permit = match Arc::clone(&permits).try_acquire_owned() {
-                            Ok(permit) => permit,
-                            Err(_) => {
-                                tracing::warn!(
-                                    peer = %peer.ip(),
-                                    max = self.shared.max_connections,
-                                    "refused a WebSocket connection over the concurrency cap"
-                                );
-                                // Dropping the stream closes it before the
-                                // upgrade, so nothing is buffered or queued.
-                                drop(stream);
-                                continue;
-                            }
-                        };
                         let shared = Arc::clone(&self.shared);
+                        let permits = Arc::clone(&permits);
+                        let refused = Arc::clone(&refused);
                         tokio::spawn(async move {
-                            // The permit lives for the whole session.
-                            let _permit = permit;
-                            handle_connection(stream, peer.ip(), shared).await;
+                            serve_connection(stream, peer.ip(), shared, &permits, &refused).await;
                         });
                     }
                     Err(error) if is_transient(&error) => continue,
@@ -167,6 +175,46 @@ impl WebSocketServer {
             }
         }
     }
+}
+
+/// Route one accepted socket to the main or the refusal budget.
+///
+/// The permit lives for the whole session and is released when the task ends,
+/// so a session cannot outlive its slot. A refused peer gets a short, small
+/// budget instead: this keeps the main permits free even under a public flood.
+async fn serve_connection(
+    stream: TcpStream,
+    peer_ip: IpAddr,
+    shared: Arc<Shared>,
+    permits: &Arc<Semaphore>,
+    refused: &Arc<Semaphore>,
+) {
+    if shared.policy.refuses(peer_ip) {
+        let Ok(_permit) = Arc::clone(refused).try_acquire_owned() else {
+            tracing::warn!(
+                peer = %peer_ip,
+                max = DEFAULT_REFUSED_CONNECTIONS,
+                "refused a WebSocket connection over the refusal budget"
+            );
+            drop(stream);
+            return;
+        };
+        refuse_connection(stream, peer_ip).await;
+        return;
+    }
+
+    let Ok(_permit) = Arc::clone(permits).try_acquire_owned() else {
+        tracing::warn!(
+            peer = %peer_ip,
+            max = shared.max_connections,
+            "refused a WebSocket connection over the concurrency cap"
+        );
+        // Dropping the stream closes it before the upgrade, so nothing is
+        // buffered or queued.
+        drop(stream);
+        return;
+    };
+    handle_connection(stream, shared).await;
 }
 
 fn is_transient(error: &io::Error) -> bool {
@@ -179,7 +227,30 @@ fn is_transient(error: &io::Error) -> bool {
     )
 }
 
-async fn handle_connection(stream: TcpStream, peer_ip: IpAddr, shared: Arc<Shared>) {
+/// Refuse a source the policy rejects, without touching the main permits.
+///
+/// The upgrade is deliberately done first: the 4001 close code is a WebSocket
+/// close frame and cannot be sent on a raw TCP stream. Policy is still
+/// evaluated before any hello byte is read or parsed. The whole path is capped
+/// by [`REFUSED_TIMEOUT`] so a peer that stalls the upgrade cannot hold the
+/// small refusal budget for long.
+async fn refuse_connection(stream: TcpStream, peer_ip: IpAddr) {
+    tracing::warn!(%peer_ip, "refused a public WebSocket source");
+    let refusal = async {
+        let config = WebSocketConfig {
+            max_message_size: Some(PRE_AUTH_MAX_BYTES),
+            max_frame_size: Some(PRE_AUTH_MAX_BYTES),
+            ..WebSocketConfig::default()
+        };
+        let Ok(mut socket) = accept_async_with_config(stream, Some(config)).await else {
+            return;
+        };
+        send_close(&mut socket, CLOSE_UNAUTHORIZED, "source address refused").await;
+    };
+    let _ = tokio::time::timeout(REFUSED_TIMEOUT, refusal).await;
+}
+
+async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
     // The handshake timeout also bounds the WebSocket upgrade, so a peer that
     // opens TCP and stalls before completing the upgrade cannot pin a slot.
     let config = WebSocketConfig {
@@ -195,17 +266,6 @@ async fn handle_connection(stream: TcpStream, peer_ip: IpAddr, shared: Arc<Share
     let Ok(Ok(mut socket)) = upgraded else {
         return;
     };
-
-    // D6: a refused source never reaches the handshake, let alone a method.
-    //
-    // The upgrade is deliberately done first: the 4001 close code is a
-    // WebSocket close frame and cannot be sent on a raw TCP stream. Policy is
-    // still evaluated before any hello byte is read or parsed.
-    if shared.policy.refuses(peer_ip) {
-        tracing::warn!(%peer_ip, "refused a public WebSocket source");
-        send_close(&mut socket, CLOSE_UNAUTHORIZED, "source address refused").await;
-        return;
-    }
 
     let _ = run_session(&mut socket, &shared).await;
     let _ = socket.close(None).await;
@@ -237,6 +297,8 @@ async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -
 
     // Refuse a non-contributory key exchange (all-zero or low-order client
     // key) before any key is derived or `e2ee_ready` is sent.
+    // `shared_key` returns a `Zeroizing` buffer so the caller's copy is wiped
+    // when the schedule is derived (a plain `[u8; 32]` is `Copy`).
     let Some(shared_secret) = shared.keypair.shared_key(&hello.client_public_key) else {
         tracing::warn!("refused a non-contributory client public key");
         send_close(socket, CLOSE_UNAUTHORIZED, "weak client public key").await;
@@ -338,16 +400,7 @@ async fn authenticate(
         return Ok(false);
     }
 
-    let ok = match &auth.credential {
-        Credential::Token(token) => shared.auth.verify_token(token),
-        Credential::Proof {
-            device_id,
-            signature,
-        } => {
-            let message = e2ee::device_proof_message("auth", &keys.transcript_hash);
-            shared.auth.verify_proof(device_id, &message, signature)
-        }
-    };
+    let ok = verify_credential(shared, keys, auth.credential).await;
     if !ok {
         reject_auth(socket, keys, outbound, "unknown device credential").await?;
         return Ok(false);
@@ -356,6 +409,31 @@ async fn authenticate(
     let reply = e2ee::authenticated_reply(&keys.transcript_hash).to_string();
     send_sealed_text(socket, keys, outbound, &reply).await?;
     Ok(true)
+}
+
+/// Verify a token or proof off the async executor.
+///
+/// The file-backed registry reads and parses `orca-devices.json` on every
+/// attempt (deliberately, so a revoked token is refused on the next attempt),
+/// so it must not run on a runtime worker thread.
+async fn verify_credential(shared: &Shared, keys: &SessionKeys, credential: Credential) -> bool {
+    let auth = Arc::clone(&shared.auth);
+    match credential {
+        Credential::Token(token) => {
+            tokio::task::spawn_blocking(move || auth.verify_token(token.as_str()))
+                .await
+                .unwrap_or(false)
+        }
+        Credential::Proof {
+            device_id,
+            signature,
+        } => {
+            let message = e2ee::device_proof_message("auth", &keys.transcript_hash);
+            tokio::task::spawn_blocking(move || auth.verify_proof(&device_id, &message, &signature))
+                .await
+                .unwrap_or(false)
+        }
+    }
 }
 
 async fn reject_auth(
@@ -379,7 +457,9 @@ async fn request_loop(
 ) -> io::Result<()> {
     let mut failures = 0u32;
     loop {
-        let Some(message) = receive_message(socket, Duration::MAX).await? else {
+        // An authenticated session that goes quiet is closed after the idle
+        // timeout instead of pinning a connection permit forever.
+        let Some(message) = receive_message(socket, shared.idle_timeout).await? else {
             return Ok(());
         };
         let payload = match message {
@@ -539,7 +619,13 @@ async fn send_sealed_text(
 }
 
 async fn send_message(socket: &mut WebSocketStream<TcpStream>, message: Message) -> io::Result<()> {
-    socket.send(message).await.map_err(io::Error::other)
+    match tokio::time::timeout(WRITE_TIMEOUT, socket.send(message)).await {
+        Ok(result) => result.map_err(io::Error::other),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "WebSocket write timed out",
+        )),
+    }
 }
 
 async fn send_close(socket: &mut WebSocketStream<TcpStream>, code: u16, reason: &str) {
@@ -553,17 +639,16 @@ async fn send_close(socket: &mut WebSocketStream<TcpStream>, code: u16, reason: 
         code: CloseCode::Library(code),
         reason: reason[..limit].to_owned().into(),
     }));
-    let _ = socket.send(frame).await;
-    let _ = socket.flush().await;
+    // A peer that stops reading must not hold the task (and its permit) in a
+    // blocking write forever.
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, socket.send(frame)).await;
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, socket.flush()).await;
 }
 
 async fn receive_message(
     socket: &mut WebSocketStream<TcpStream>,
     timeout: Duration,
 ) -> io::Result<Option<Message>> {
-    if timeout == Duration::MAX {
-        return socket.next().await.transpose().map_err(io::Error::other);
-    }
     match tokio::time::timeout(timeout, socket.next()).await {
         Ok(Some(Ok(message))) => Ok(Some(message)),
         Ok(Some(Err(error))) => Err(io::Error::other(error)),

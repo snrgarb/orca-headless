@@ -28,7 +28,7 @@ use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 use xsalsa20poly1305::aead::{Aead, KeyInit};
 use xsalsa20poly1305::{Nonce, XSalsa20Poly1305};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// The keypair file the CLI reads to pin the host key (`nv` in the bundle).
 pub const KEYPAIR_FILE_NAME: &str = "orca-e2ee-keypair.json";
@@ -82,7 +82,10 @@ impl E2eeKeypair {
     pub fn generate() -> Result<Self> {
         let mut secret = [0u8; KEY_LEN];
         getrandom::fill(&mut secret).context("gather entropy for the E2EE keypair")?;
-        Ok(Self::from_secret(secret))
+        let keypair = Self::from_secret(secret);
+        // `from_secret` takes the array by value; wipe this caller's copy too.
+        secret.zeroize();
+        Ok(keypair)
     }
 
     /// Wrap 32 secret bytes. X25519 clamping happens when the scalar is used,
@@ -114,14 +117,20 @@ impl E2eeKeypair {
     /// peer point makes the X25519 output all-zero, so an attacker who sent one
     /// would know the session keys. The caller must refuse the handshake with
     /// 4001 rather than derive keys.
-    pub fn shared_key(&self, peer_public: &[u8; KEY_LEN]) -> Option<[u8; KEY_LEN]> {
+    ///
+    /// The key is returned in [`Zeroizing`] because `[u8; 32]` is `Copy`: a
+    /// plain array could be copied out and left in memory after this function
+    /// returns.
+    pub fn shared_key(&self, peer_public: &[u8; KEY_LEN]) -> Option<Zeroizing<[u8; KEY_LEN]>> {
         let static_secret = StaticSecret::from(self.secret);
         let shared = static_secret.diffie_hellman(&PublicKey::from(*peer_public));
         if !shared.was_contributory() {
             return None;
         }
         let zero_nonce = [0u8; 16];
-        Some(salsa20::hsalsa::<U10>(shared.as_bytes().into(), (&zero_nonce).into()).into())
+        let key: [u8; KEY_LEN] =
+            salsa20::hsalsa::<U10>(shared.as_bytes().into(), (&zero_nonce).into()).into();
+        Some(Zeroizing::new(key))
     }
 
     /// Load `orca-e2ee-keypair.json` from `dir`, creating it atomically with
@@ -170,19 +179,27 @@ fn read_keypair(path: &Path) -> std::io::Result<E2eeKeypair> {
     if mode != 0o600 {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
-    let raw = std::fs::read(path)?;
-    let parsed: KeypairFile = serde_json::from_slice(&raw)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut raw = std::fs::read(path)?;
+    let parsed = serde_json::from_slice::<KeypairFile>(&raw)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+    // The file body contains the secret key; wipe it even on a parse error.
+    raw.zeroize();
+    let parsed = parsed?;
     let public = decode_canonical_base64(&parsed.public_key_b64)
         .filter(|bytes| bytes.len() == KEY_LEN)
         .ok_or_else(|| invalid_data("publicKeyB64 is not a 32-byte base64 key"))?;
-    let mut secret = decode_canonical_base64(&parsed.secret_key_b64)
+    // Move the base64 secret into a `Zeroizing` wrapper before decoding so every
+    // early return below (and the final drop) wipes it.
+    let secret_key_b64 = Zeroizing::new(parsed.secret_key_b64);
+    let mut secret = decode_canonical_base64(secret_key_b64.as_str())
         .filter(|bytes| bytes.len() == KEY_LEN)
         .ok_or_else(|| invalid_data("secretKeyB64 is not a 32-byte base64 key"))?;
     let mut secret_bytes = [0u8; KEY_LEN];
     secret_bytes.copy_from_slice(&secret);
     secret.zeroize();
     let keypair = E2eeKeypair::from_secret(secret_bytes);
+    // `from_secret` takes the array by value; wipe this caller's copy too.
+    secret_bytes.zeroize();
     if keypair.public != public.as_slice() {
         return Err(invalid_data("the E2EE keypair public key does not match"));
     }
@@ -193,11 +210,14 @@ fn write_keypair_atomic(path: &Path, keypair: &E2eeKeypair) -> std::io::Result<(
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let file = KeypairFile {
+    let mut file = KeypairFile {
         public_key_b64: STANDARD.encode(keypair.public),
         secret_key_b64: STANDARD.encode(keypair.secret),
     };
-    let mut raw = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
+    let serialized = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other);
+    // The struct holds the base64 secret only to serialize it; wipe it now.
+    file.secret_key_b64.zeroize();
+    let mut raw = serialized?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -264,10 +284,11 @@ pub struct SessionKeys {
 
 /// `deriveV2KeySchedule` (`C3e`) and the transcript hash.
 ///
-/// Takes the shared secret by value and wipes it: it is only needed to key the
-/// HKDF and must not outlive this function.
+/// Takes the shared secret in [`Zeroizing`] so the caller cannot keep a live
+/// copy after the schedule is derived (a plain `[u8; 32]` is `Copy`, so wiping
+/// a by-value parameter would only wipe the callee's copy).
 pub fn derive_session_keys(
-    mut shared_secret: [u8; KEY_LEN],
+    shared_secret: Zeroizing<[u8; KEY_LEN]>,
     client_nonce: &[u8; KEY_LEN],
     desktop_nonce: &[u8; KEY_LEN],
     transcript: &[u8],
@@ -286,7 +307,7 @@ pub fn derive_session_keys(
     let mut okm = [0u8; 96];
     // `expand` only fails for absurd output lengths; 96 is a valid length, so
     // this cannot fail for a valid HKDF-SHA256 instantiation.
-    if Hkdf::<Sha256>::new(Some(&salt), &shared_secret)
+    if Hkdf::<Sha256>::new(Some(&salt), &shared_secret[..])
         .expand(&info, &mut okm)
         .is_err()
     {
@@ -294,7 +315,7 @@ pub fn derive_session_keys(
         // never authenticate, so the caller fails closed.
         okm = [0u8; 96];
     }
-    shared_secret.zeroize();
+    // `shared_secret` zeroizes when it drops at the end of this scope.
 
     let mut mobile_to_desktop = [0u8; KEY_LEN];
     let mut desktop_to_mobile = [0u8; KEY_LEN];
@@ -745,13 +766,32 @@ pub struct AuthRequest {
 }
 
 /// Either a device token or an Ed25519 proof.
-#[derive(Debug, Clone)]
+///
+/// The token lives in [`Zeroizing`] so it is wiped on drop, and `Debug` is
+/// redacted by hand so a log line can never print it.
+#[derive(Clone)]
 pub enum Credential {
-    Token(String),
+    Token(Zeroizing<String>),
     Proof {
         device_id: String,
         signature: Vec<u8>,
     },
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token(_) => formatter.write_str("Credential::Token([REDACTED])"),
+            Self::Proof {
+                device_id,
+                signature,
+            } => formatter
+                .debug_struct("Credential::Proof")
+                .field("device_id", device_id)
+                .field("signature_len", &signature.len())
+                .finish(),
+        }
+    }
 }
 
 /// Parse the sealed `e2ee_auth` JSON. Extra fields (`clientCapabilities`) are
@@ -771,7 +811,7 @@ pub fn parse_auth(value: &Value) -> Result<AuthRequest, String> {
         .ok_or("transcriptHashB64 is not a 32-byte base64 hash")?;
 
     let credential = match value.get("deviceToken").and_then(Value::as_str) {
-        Some(token) => Credential::Token(token.to_owned()),
+        Some(token) => Credential::Token(Zeroizing::new(token.to_owned())),
         None => {
             let device_id = value
                 .get("deviceId")
@@ -824,19 +864,18 @@ mod tests {
         // must derive the same box-before key from opposite sides.
         let alice = E2eeKeypair::from_secret([1u8; 32]);
         let bob = E2eeKeypair::from_secret([2u8; 32]);
-        assert_eq!(
-            alice.shared_key(&bob.public_key()),
-            bob.shared_key(&alice.public_key())
-        );
+        let alice_key = alice.shared_key(&bob.public_key()).expect("alice key");
+        let bob_key = bob.shared_key(&alice.public_key()).expect("bob key");
+        assert_eq!(*alice_key, *bob_key);
     }
 
     #[test]
     fn key_schedule_is_96_bytes_in_the_documented_order() {
-        let shared = [3u8; 32];
+        let shared = Zeroizing::new([3u8; 32]);
         let client_nonce = [4u8; 32];
         let desktop_nonce = [5u8; 32];
         let transcript = b"transcript";
-        let keys = derive_session_keys(shared, &client_nonce, &desktop_nonce, transcript);
+        let keys = derive_session_keys(shared.clone(), &client_nonce, &desktop_nonce, transcript);
         assert_ne!(keys.mobile_to_desktop, keys.desktop_to_mobile);
         assert_eq!(keys.session_id.len(), SESSION_ID_LEN);
         assert_eq!(keys.transcript_hash, Sha256::digest(transcript).as_slice());
@@ -845,6 +884,14 @@ mod tests {
         // every output.
         let other = derive_session_keys(shared, &[9u8; 32], &desktop_nonce, transcript);
         assert_ne!(keys.mobile_to_desktop, other.mobile_to_desktop);
+    }
+
+    #[test]
+    fn credential_debug_redacts_the_token() {
+        let credential = Credential::Token(Zeroizing::new("super-secret-token".into()));
+        let rendered = format!("{credential:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
     }
 
     #[test]

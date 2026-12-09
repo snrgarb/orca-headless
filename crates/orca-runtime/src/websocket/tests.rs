@@ -59,6 +59,7 @@ fn shared_with_limit(
         auth,
         policy,
         handshake_timeout: Duration::from_secs(5),
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
         max_message_bytes: 1024 * 1024,
         max_connections: DEFAULT_MAX_CONNECTIONS,
     })
@@ -77,8 +78,28 @@ fn shared_with_cap(auth: Arc<dyn DeviceAuth>, max_connections: usize) -> Arc<Sha
         auth,
         policy: SourcePolicy::default(),
         handshake_timeout: Duration::from_secs(5),
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
         max_message_bytes: 1024 * 1024,
         max_connections,
+    })
+}
+
+/// Shared state with a short idle timeout, for the idle-session test.
+fn shared_with_idle(auth: Arc<dyn DeviceAuth>, idle_timeout: Duration) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: registry(),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout,
+        max_message_bytes: 1024 * 1024,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
     })
 }
 
@@ -592,8 +613,10 @@ async fn a_public_peer_is_refused_before_the_hello() {
     // Inject a public peer address: 8.8.8.8 is never the real peer in a test.
     let injected = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
     let task = tokio::spawn(async move {
+        let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
+        let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
         let (stream, _) = listener.accept().await.expect("accept");
-        handle_connection(stream, injected, shared).await;
+        serve_connection(stream, injected, shared, &permits, &refused).await;
     });
 
     let (mut socket, _) = connect_async(format!("ws://{addr}"))
@@ -617,13 +640,100 @@ async fn allow_public_lets_the_same_injected_peer_handshake() {
     let addr = listener.local_addr().expect("addr");
     let injected = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
     let task = tokio::spawn(async move {
+        let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
+        let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
         let (stream, _) = listener.accept().await.expect("accept");
-        handle_connection(stream, injected, shared).await;
+        serve_connection(stream, injected, shared, &permits, &refused).await;
     });
 
     let (_client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
         .await
         .expect("handshake");
     assert_eq!(reply["type"], "e2ee_authenticated");
+    task.abort();
+}
+
+#[tokio::test]
+async fn refused_public_peers_do_not_block_a_permitted_client() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    // One main permit: a single refused peer taking a main slot would starve
+    // the permitted client below.
+    let shared = shared_with_cap(auth, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let permits = Arc::new(Semaphore::new(1));
+    let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
+    let public = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+    // 64 peers open TCP but never upgrade. Each is classified public, so it can
+    // only consume a refusal permit; at most `DEFAULT_REFUSED_CONNECTIONS`
+    // stall in the refusal path and the rest are dropped.
+    let mut clients = Vec::new();
+    for _ in 0..64 {
+        clients.push(
+            tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("refused client connects"),
+        );
+    }
+    let mut refused_tasks = Vec::new();
+    for _ in 0..64 {
+        let (stream, _) = listener.accept().await.expect("accept a refused peer");
+        let shared = Arc::clone(&shared);
+        let permits = Arc::clone(&permits);
+        let refused = Arc::clone(&refused);
+        refused_tasks.push(tokio::spawn(async move {
+            serve_connection(stream, public, shared, &permits, &refused).await;
+        }));
+    }
+
+    // The main permit is untouched: a loopback client still handshakes while
+    // the refusal path is full.
+    let client =
+        tokio::spawn(async move { TestClient::connect(addr, token_auth("tok-abc")).await });
+    let (stream, _) = listener.accept().await.expect("accept the permitted peer");
+    let permitted_shared = Arc::clone(&shared);
+    let permitted_permits = Arc::clone(&permits);
+    let permitted_refused = Arc::clone(&refused);
+    let permitted = tokio::spawn(async move {
+        serve_connection(
+            stream,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            permitted_shared,
+            &permitted_permits,
+            &permitted_refused,
+        )
+        .await;
+    });
+
+    let (_client, reply) = client
+        .await
+        .expect("join the client")
+        .expect("the permitted client must handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    for task in refused_tasks {
+        task.abort();
+    }
+    permitted.abort();
+    drop(clients);
+}
+
+#[tokio::test]
+async fn an_idle_authenticated_session_is_closed_after_the_timeout() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_idle(auth, Duration::from_millis(150))).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // Send nothing: the server must release the session after the idle timeout.
+    let message = next_message(&mut client.socket).await;
+    assert!(
+        matches!(message, Message::Close(_)),
+        "an idle session must be closed, got {message:?}"
+    );
     task.abort();
 }

@@ -1,7 +1,7 @@
 //! Startup and shutdown of a real runtime process.
 
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -136,6 +136,7 @@ async fn start_websocket(
             refuse_public: section.refuse_public,
         },
         max_connections: section.max_connections,
+        idle_timeout: std::time::Duration::from_secs(section.idle_timeout_seconds),
         ..WebSocketSettings::new(listen)
     };
     // Persist before binding: the effective policy is auditable even if the
@@ -182,6 +183,12 @@ fn published_endpoint(local: std::net::SocketAddr, advertise: Option<&str>) -> S
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     if let Some(host) = advertise {
+        // `advertise` is validated as an IP literal or a hostname at config
+        // load; an IPv6 literal must be bracketed in a URL.
+        let host = match host.parse::<IpAddr>() {
+            Ok(IpAddr::V6(_)) => format!("[{host}]"),
+            _ => host.to_owned(),
+        };
         return format!("ws://{host}:{}", local.port());
     }
     let ip = match local.ip() {
@@ -254,8 +261,13 @@ impl RuntimeLock {
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
             .open(&path)
             .with_context(|| format!("open runtime lock {}", path.display()))?;
+        // `mode` only applies on create; re-assert 0600 on an existing file so
+        // a lock left by an older build is not world-readable.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("make runtime lock {} private", path.display()))?;
         if file.try_lock().is_err() {
             bail!(
                 "another orca-rs runtime is already running on {}",
@@ -366,6 +378,16 @@ mod tests {
     }
 
     #[test]
+    fn the_runtime_lock_is_private() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _lock = RuntimeLock::acquire(dir.path())?;
+        let path = dir.path().join("orca-rs.lock");
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the lock file must be 0600");
+        Ok(())
+    }
+
+    #[test]
     fn published_endpoint_never_advertises_a_wildcard() {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -381,6 +403,11 @@ mod tests {
         assert_eq!(
             published_endpoint(v4, Some("runtime.example")),
             "ws://runtime.example:6770"
+        );
+        assert_eq!(
+            published_endpoint(v4, Some("2001:db8::1")),
+            "ws://[2001:db8::1]:6770",
+            "an IPv6 advertise address must be bracketed"
         );
     }
 

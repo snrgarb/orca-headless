@@ -64,8 +64,12 @@ pub struct WebSocketSection {
     pub refuse_public: bool,
     /// Hard cap on concurrent WebSocket connections (`0` is rejected).
     pub max_connections: usize,
+    /// Post-auth idle timeout in seconds (`0` is rejected). An authenticated
+    /// session that sends nothing for this long is closed and its slot released.
+    pub idle_timeout_seconds: u64,
     /// Address to publish in `orca-runtime.json` when `bind` is a wildcard.
-    /// Unset means loopback is published instead of `0.0.0.0`/`::`.
+    /// Unset means loopback is published instead of `0.0.0.0`/`::`. Must be an
+    /// IP literal or a hostname: never a URL, a port or a wildcard address.
     pub advertise: Option<String>,
 }
 
@@ -76,6 +80,7 @@ impl Default for WebSocketSection {
             port: DEFAULT_WEBSOCKET_PORT,
             refuse_public: true,
             max_connections: crate::websocket::DEFAULT_MAX_CONNECTIONS,
+            idle_timeout_seconds: crate::websocket::DEFAULT_IDLE_TIMEOUT.as_secs(),
             advertise: None,
         }
     }
@@ -92,6 +97,63 @@ impl WebSocketSection {
         })?;
         Ok(SocketAddr::new(ip, self.port))
     }
+
+    /// Validate the optional published address.
+    pub fn validate_advertise(&self) -> Result<()> {
+        match &self.advertise {
+            Some(advertise) => validate_advertise_host(advertise),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Check the `advertise` host written into the discovery file.
+///
+/// The value is placed verbatim into `ws://{host}:{port}` (IPv6 is bracketed by
+/// the publisher), so a URL, a port, whitespace or any other junk would produce
+/// a broken or misleading endpoint. Wildcard addresses are rejected because a
+/// client cannot dial them; an unset `advertise` already means "publish
+/// loopback".
+pub fn validate_advertise_host(value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("websocket.advertise must not be empty when set");
+    }
+    if value.chars().any(char::is_whitespace) {
+        bail!("websocket.advertise must not contain whitespace, got {value:?}");
+    }
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        if ip.is_unspecified() {
+            bail!(
+                "websocket.advertise must not be an unspecified address such as 0.0.0.0 or ::, got {value:?}"
+            );
+        }
+        return Ok(());
+    }
+    if !is_hostname(value) {
+        bail!(
+            "websocket.advertise must be an IP address or a hostname such as runtime.example, got {value:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A DNS hostname: dot-separated labels of ASCII letters, digits and hyphens,
+/// never starting or ending with a hyphen, at most 63 bytes each and 253 total.
+/// One trailing dot (the FQDN form) is accepted.
+fn is_hostname(value: &str) -> bool {
+    let name = value.strip_suffix('.').unwrap_or(value);
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -122,11 +184,10 @@ impl FileConfig {
             if websocket.max_connections == 0 {
                 bail!("websocket.max_connections must be at least 1");
             }
-            if let Some(advertise) = &websocket.advertise {
-                if advertise.trim().is_empty() {
-                    bail!("websocket.advertise must not be empty when set");
-                }
+            if websocket.idle_timeout_seconds == 0 {
+                bail!("websocket.idle_timeout_seconds must be at least 1");
             }
+            websocket.validate_advertise()?;
         }
         // Validate the logging level now so a typo fails at startup rather than
         // silently disabling logs.
@@ -315,6 +376,73 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_idle_timeout_is_rejected() {
+        let config = FileConfig {
+            websocket: Some(WebSocketSection {
+                idle_timeout_seconds: 0,
+                ..WebSocketSection::default()
+            }),
+            ..FileConfig::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.to_string().contains("idle_timeout_seconds"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn advertise_accepts_an_ip_or_a_hostname() {
+        for host in [
+            "192.0.2.10",
+            "2001:db8::1",
+            "runtime.example",
+            "box.local",
+            "example.com.",
+        ] {
+            validate_advertise_host(host)
+                .unwrap_or_else(|error| panic!("{host:?} must be valid: {error}"));
+        }
+    }
+
+    #[test]
+    fn advertise_rejects_wildcards_whitespace_and_garbage() {
+        for host in [
+            "0.0.0.0",
+            "::",
+            "::0",
+            "",
+            " ",
+            "   ",
+            "a b",
+            "runtime example",
+            "ws://runtime.example",
+            "runtime.example:6770",
+            "runtime.example/path",
+            "-bad.example",
+            "bad-.example",
+            "under_score.example",
+            "192.0.2.10/8",
+        ] {
+            let result = validate_advertise_host(host);
+            assert!(result.is_err(), "{host:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn config_load_rejects_a_bad_advertise_address() {
+        let config = FileConfig {
+            websocket: Some(WebSocketSection {
+                advertise: Some("0.0.0.0".into()),
+                ..WebSocketSection::default()
+            }),
+            ..FileConfig::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("websocket.advertise"), "{error}");
+    }
+
+    #[test]
     fn toml_parses_and_keeps_defaults_for_missing_fields() -> Result<()> {
         let config: FileConfig = toml::from_str(
             r#"
@@ -345,6 +473,7 @@ mod tests {
         );
         assert!(websocket.refuse_public, "D6 default");
         assert_eq!(websocket.max_connections, 64);
+        assert_eq!(websocket.idle_timeout_seconds, 600);
         assert!(websocket.advertise.is_none());
 
         let config: FileConfig = toml::from_str(
