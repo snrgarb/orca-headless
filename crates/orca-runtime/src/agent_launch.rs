@@ -8,13 +8,24 @@
 //!
 //! * claude gets `--settings <session settings>`; claude loads "more settings"
 //!   (`claude --help`) and merges them over the user's own settings.
-//! * opencode gets `OPENCODE_CONFIG_CONTENT` with a single plugin entry; that is
-//!   an extra virtual config layer (OpenCode's `Config.load`) and its `plugins`
-//!   arrays merge across layers, so the global config still loads.
+//! * opencode **2.x** gets `OPENCODE_CONFIG_CONTENT` with a single plugin entry;
+//!   that is an extra virtual config layer (OpenCode's `Config.load`) and its
+//!   `plugins` arrays merge across layers, so the global config still loads. The
+//!   managed plugin uses the v2 shape `export default { id, setup }`, which is
+//!   what the installed 2.4.2 loader (`PluginModule.loadServer`) validates.
+//!   opencode **1.x** used the `plugin` key and a named-export function; this
+//!   runtime does not generate that shape, so a 1.x binary is launched without
+//!   hooks and its status comes from `tui-idle` quiescence, exactly as for codex.
 //! * codex has no per-invocation way to add *trusted* hooks: hooks in
 //!   `config.toml`/`hooks.json` are non-managed and must be reviewed with
 //!   `/hooks` first, so a hook injected with `-c` would be skipped. It is
 //!   launched without hooks and its status comes from `tui-idle` quiescence.
+//!
+//! Departures worth knowing (`docs/protocol/capability-matrix.md` §7):
+//! transcript roots are resolved from `$HOME`, so a user-set `CLAUDE_CONFIG_DIR`
+//! or `CODEX_HOME` is ignored when looking for a transcript (the agent itself
+//! still sees and uses those variables); opencode transcripts are not read
+//! because its storage is not `.jsonl`; and codex runs without hooks.
 //!
 //! The hook itself is a small shell script (and an equivalent opencode plugin)
 //! that reads the endpoint file the runtime writes and POSTs the event to the
@@ -71,6 +82,10 @@ pub struct LaunchContext<'a> {
     pub port: u16,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+    /// The installed opencode major version. `None` in production, where it is
+    /// probed from `opencode --version` and cached; tests set it so they never
+    /// depend on the machine's opencode.
+    pub opencode_major: Option<u8>,
 }
 
 /// The program, arguments and extra environment a launch needs.
@@ -209,7 +224,7 @@ fn prepare_session(kind: AgentKind, context: &LaunchContext<'_>) -> Result<Prepa
     create_private_dir(&session_dir)?;
     let script = write_hook_script(context)?;
     let endpoint = write_endpoint_file(&session_dir, kind, context)?;
-    let hooks = prepare_hook_config(kind, &session_dir, &script)?;
+    let hooks = prepare_hook_config(kind, &session_dir, &script, context.opencode_major)?;
     Ok(Prepared {
         script,
         endpoint,
@@ -224,7 +239,12 @@ pub fn session_dir(data_dir: &Path, session_id: &str) -> PathBuf {
 
 /// Add hooks without moving any agent config root. See the module docs for the
 /// mechanism and its evidence.
-fn prepare_hook_config(kind: AgentKind, session_dir: &Path, script: &Path) -> Result<HookWiring> {
+fn prepare_hook_config(
+    kind: AgentKind,
+    session_dir: &Path,
+    script: &Path,
+    opencode_major: Option<u8>,
+) -> Result<HookWiring> {
     match kind {
         AgentKind::Claude => {
             let path = session_dir.join("claude-settings.json");
@@ -245,6 +265,20 @@ fn prepare_hook_config(kind: AgentKind, session_dir: &Path, script: &Path) -> Re
             })
         }
         AgentKind::Opencode => {
+            // The managed plugin is opencode 2.x only: it exports
+            // `{ id, setup }`, and 2.x reads that from `plugins`. A 1.x binary
+            // reads a `plugin` key and a named-export function, which this
+            // runtime does not generate, so it launches without hooks and
+            // `tui-idle` falls back to quiescence. An unknown version (probe
+            // failed) is treated the same: a wrong config layer could stop
+            // opencode from starting at all.
+            let major = opencode_major.or_else(|| installed_opencode_major(kind.binary()));
+            if !matches!(major, Some(version) if version >= 2) {
+                return Ok(HookWiring {
+                    env: BTreeMap::new(),
+                    settings: None,
+                });
+            }
             let dir = session_dir.join("opencode-plugins").join("orca-status");
             let plugin = dir.join("index.js");
             write_private_dir_file(&dir, &plugin, opencode_plugin())?;
@@ -261,6 +295,78 @@ fn prepare_hook_config(kind: AgentKind, session_dir: &Path, script: &Path) -> Re
             })
         }
     }
+}
+
+/// How long the opencode version probe may take before the binary is killed.
+/// Only `--version` is run, once per binary path and process.
+const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The installed opencode major version, cached for the life of the runtime.
+fn installed_opencode_major(binary: &str) -> Option<u8> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Option<u8>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some(cached) = cache.get(binary) {
+            return *cached;
+        }
+    }
+    let detected = probe_opencode_major(binary);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(binary.to_owned(), detected);
+    }
+    detected
+}
+
+/// Run `opencode --version` with a bounded wait and parse the major number.
+/// `--version` is the only invocation this runtime makes outside a PTY.
+fn probe_opencode_major(binary: &str) -> Option<u8> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(binary)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + VERSION_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    parse_version_major(&text)
+}
+
+/// `opencode v2.4.2`, `2.4.2` or a banner containing one of those.
+fn parse_version_major(text: &str) -> Option<u8> {
+    text.split_whitespace().find_map(|token| {
+        let token = token.trim_start_matches('v');
+        let (major, rest) = token.split_once('.')?;
+        if !rest.chars().next()?.is_ascii_digit() {
+            return None;
+        }
+        major.parse::<u8>().ok()
+    })
 }
 
 /// The `ORCA_AGENT_*` environment an agent launch gets. These are the stock
@@ -486,11 +592,22 @@ fn write_claude_settings(path: &Path, script: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The managed opencode status plugin. It resolves the hook endpoint from the
-/// per-session endpoint file on every report, so a restarted runtime with a new
-/// ephemeral port keeps working without restarting opencode.
+/// The managed opencode status plugin, in the opencode 2.x shape.
+///
+/// opencode 2.4.2's `PluginModule.loadServer` requires the module's **default**
+/// export to be an object with an `id` and a `setup` (or `effect`) function; a
+/// v1-style named export is logged as "failed to load plugin". The events it
+/// subscribes to are the v2 names (`session.status`, `session.idle`,
+/// `session.error`, `permission.asked`, `message.updated`,
+/// `session.text.ended`).
+///
+/// It resolves the hook endpoint from the per-session endpoint file on every
+/// report, so a restarted runtime with a new ephemeral port keeps working
+/// without restarting opencode.
 fn opencode_plugin() -> &'static str {
     r#"// Managed by orca-rs. Reports opencode events to the runtime over loopback.
+// opencode 2.x loads this from OPENCODE_CONFIG_CONTENT.plugins and requires the
+// default export to be { id, setup } (or { id, effect }).
 import { readFileSync } from "node:fs"
 
 const endpoint = () => {
@@ -512,6 +629,7 @@ const endpoint = () => {
 }
 
 async function report(event, extra = {}) {
+  // Re-read the endpoint on every report: a restarted runtime binds a new port.
   const hook = endpoint()
   if (!hook) return
   const body = new URLSearchParams({
@@ -532,20 +650,63 @@ async function report(event, extra = {}) {
   } catch {}
 }
 
-export const OrcaStatus = async () => ({
-  event: async ({ event }) => {
-    const type = event?.type ?? ""
-    if (type === "session.idle") return report("idle")
-    if (type === "session.error") return report("stop_failure")
-    if (type === "permission.updated") return report("permission_request")
-    if (type === "message.updated") {
-      const info = event?.properties?.info
-      if (info?.role === "user") return report("user_prompt_submit", { prompt: info?.text ?? "" })
-      if (info?.role === "assistant") return report("agent_turn_complete", { last_assistant_message: info?.text ?? "" })
-    }
-    return undefined
+const messageText = (info) => {
+  if (typeof info?.text === "string") return info.text
+  if (!Array.isArray(info?.parts)) return ""
+  return info.parts
+    .filter((part) => part?.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("")
+}
+
+export default {
+  id: "orca-status",
+  async setup(ctx) {
+    const controller = new AbortController()
+    const types = [
+      "session.idle",
+      "session.status",
+      "session.error",
+      "permission.asked",
+      "message.updated",
+      "session.text.ended",
+    ]
+    let lastAssistant = ""
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types,
+          signal: controller.signal,
+        })) {
+          const type = event?.type ?? ""
+          const properties = event?.properties ?? {}
+          if (type === "session.idle") {
+            await report("idle", { last_assistant_message: lastAssistant })
+            lastAssistant = ""
+          } else if (type === "session.status") {
+            const status = properties.status?.type
+            if (status === "busy") await report("working")
+            else if (status === "idle") {
+              await report("idle", { last_assistant_message: lastAssistant })
+            }
+          } else if (type === "session.error") {
+            await report("stop_failure")
+          } else if (type === "permission.asked") {
+            await report("permission_request", { prompt: properties.action ?? "" })
+          } else if (type === "session.text.ended") {
+            lastAssistant = properties.text ?? lastAssistant
+          } else if (type === "message.updated") {
+            const info = properties.info
+            if (info?.role === "user") {
+              await report("user_prompt_submit", { prompt: messageText(info) })
+            }
+          }
+        }
+      } catch {}
+    })()
+    return () => controller.abort()
   },
-})
+}
 "#
 }
 
@@ -669,6 +830,19 @@ mod tests {
             port: 1234,
             model: None,
             effort: None,
+            // Tests never probe the machine's opencode binary.
+            opencode_major: Some(2),
+        }
+    }
+
+    fn context_with_major<'a>(
+        data_dir: &'a Path,
+        session_id: &'a str,
+        opencode_major: Option<u8>,
+    ) -> LaunchContext<'a> {
+        LaunchContext {
+            opencode_major,
+            ..context(data_dir, session_id)
         }
     }
 
@@ -747,16 +921,57 @@ mod tests {
         assert_eq!(plan.env["ORCA_AGENT_HOOK_OPENCODE_TUI"], "1");
         let content: serde_json::Value =
             serde_json::from_str(&plan.env["OPENCODE_CONFIG_CONTENT"]).expect("content json");
+        assert!(
+            content.get("plugin").is_none(),
+            "2.x uses `plugins`, not the 1.x `plugin`: {content}"
+        );
         let plugin = content["plugins"][0].as_str().expect("plugin path");
         assert!(
             Path::new(plugin).starts_with(dir.path().join("agent-sessions/agent_opencode")),
             "the plugin must live under the session dir, got {plugin}"
         );
-        assert!(Path::new(plugin).join("index.js").is_file());
+        let source = std::fs::read_to_string(Path::new(plugin).join("index.js")).expect("plugin");
+        assert!(source.contains("export default {"), "{source}");
+        assert!(source.contains("async setup(ctx)"), "{source}");
+        assert!(source.contains("session.idle"), "{source}");
+        assert!(
+            !source.contains("OrcaStatus"),
+            "the v1 named export must be gone: {source}"
+        );
         assert!(!dir
             .path()
             .join("agent-sessions/agent_opencode/opencode.json")
             .exists());
+    }
+
+    #[test]
+    fn opencode_one_gets_no_hooks_and_falls_back_to_quiescence() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let plan = prepare(
+            AgentKind::Opencode,
+            &context_with_major(dir.path(), "agent_v1", Some(1)),
+        )
+        .expect("prepare");
+        assert!(!plan.env.contains_key("OPENCODE_CONFIG_CONTENT"));
+        assert!(!dir
+            .path()
+            .join("agent-sessions/agent_v1/opencode-plugins")
+            .exists());
+        let pane = prepare_pane(
+            AgentKind::Opencode,
+            &context_with_major(dir.path(), "agent_v1_pane", Some(1)),
+        )
+        .expect("pane");
+        assert!(!pane.env.contains_key("OPENCODE_CONFIG_CONTENT"));
+    }
+
+    #[test]
+    fn opencode_version_parsing_reads_the_major_number() {
+        assert_eq!(parse_version_major("2.4.2"), Some(2));
+        assert_eq!(parse_version_major("opencode v2.4.2\n"), Some(2));
+        assert_eq!(parse_version_major("opencode 1.18.29"), Some(1));
+        assert_eq!(parse_version_major("opencode"), None);
+        assert_eq!(parse_version_major(""), None);
     }
 
     #[test]
@@ -817,5 +1032,157 @@ mod tests {
         assert_eq!(agent_from_command("printf 'claude'"), None);
         assert_eq!(agent_from_command("sh -c claude"), None);
         assert_eq!(agent_from_command("vim"), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // The generated opencode plugin, loaded the opencode 2.x way
+    // -----------------------------------------------------------------------
+
+    /// A Node check for the real plugin file: it must import as an ES module
+    /// with a default `{ id, setup }`, and each report must re-read the endpoint
+    /// file so a restarted runtime's new port is picked up.
+    const NODE_CHECK: &str = r#"
+import { createServer } from "node:http"
+import { writeFileSync } from "node:fs"
+import { pathToFileURL } from "node:url"
+
+const [pluginPath, endpointPath] = process.argv.slice(2)
+const fail = (message) => {
+  console.error(message)
+  process.exit(1)
+}
+
+function startServer() {
+  const waiters = []
+  const server = createServer((request, response) => {
+    let body = ""
+    request.on("data", (chunk) => {
+      body += chunk
+    })
+    request.on("end", () => {
+      response.writeHead(200, { "content-type": "application/json" })
+      response.end("{}")
+      const waiter = waiters.shift()
+      if (waiter) waiter(body)
+    })
+  })
+  const hit = () => new Promise((resolve) => waiters.push(resolve))
+  const listening = new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  return { server, hit, listening }
+}
+
+function channel() {
+  const queue = []
+  const waiters = []
+  return {
+    push(value) {
+      const waiter = waiters.shift()
+      if (waiter) waiter(value)
+      else queue.push(value)
+    },
+    async *stream() {
+      while (true) {
+        if (queue.length) yield queue.shift()
+        else yield await new Promise((resolve) => waiters.push(resolve))
+      }
+    },
+  }
+}
+
+const withTimeout = (promise, label) =>
+  Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(label + " timed out")), 5000)),
+  ])
+
+const first = startServer()
+const second = startServer()
+await first.listening
+await second.listening
+const writeEndpoint = (port) =>
+  writeFileSync(endpointPath, "ORCA_AGENT_HOOK_PORT='" + port + "'\nORCA_AGENT_HOOK_TOKEN='tok'\n")
+
+writeEndpoint(first.server.address().port)
+process.env.ORCA_AGENT_HOOK_ENDPOINT = endpointPath
+
+const loaded = await import(pathToFileURL(pluginPath).href)
+if (loaded.default?.id !== "orca-status") fail("default.id is not orca-status")
+if (typeof loaded.default?.setup !== "function") fail("default.setup is not a function")
+
+const events = channel()
+const cleanup = await loaded.default.setup({ event: { subscribe: () => events.stream() } })
+
+const firstHit = first.hit()
+events.push({ type: "session.idle", properties: {} })
+const idle = JSON.parse(new URLSearchParams(await withTimeout(firstHit, "first report")).get("payload"))
+if (idle.hook_event_name !== "idle") fail("first report was not idle: " + JSON.stringify(idle))
+
+writeEndpoint(second.server.address().port)
+const secondHit = second.hit()
+events.push({ type: "session.error", properties: {} })
+const failed = JSON.parse(new URLSearchParams(await withTimeout(secondHit, "second report")).get("payload"))
+if (failed.hook_event_name !== "stop_failure") {
+  fail("second report was not a failure: " + JSON.stringify(failed))
+}
+
+if (typeof cleanup === "function") await cleanup()
+first.server.close()
+second.server.close()
+process.exit(0)
+"#;
+
+    /// A Node to run the plugin check with: the bundled runtime first, then any
+    /// Node on `PATH`. The check needs ES modules and top-level await, so an
+    /// ancient Node fails the test loudly instead of being skipped.
+    fn bundled_node() -> Option<PathBuf> {
+        if let Ok(runtimes) = std::fs::read_dir("/opt/orca-server/runtimes") {
+            if let Some(node) = runtimes
+                .flatten()
+                .map(|entry| entry.path().join("bin/node"))
+                .find(|node| node.is_file())
+            {
+                return Some(node);
+            }
+        }
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("node"))
+            .find(|node| node.is_file())
+    }
+
+    #[test]
+    fn the_opencode_plugin_loads_the_v2_way_and_rereads_the_endpoint() {
+        let Some(node) = bundled_node() else {
+            eprintln!("skipping: no node found in the bundled runtime or on PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let plan =
+            prepare(AgentKind::Opencode, &context(dir.path(), "agent_node")).expect("prepare");
+        let content: serde_json::Value =
+            serde_json::from_str(&plan.env["OPENCODE_CONFIG_CONTENT"]).expect("content json");
+        let plugin =
+            Path::new(content["plugins"][0].as_str().expect("plugin path")).join("index.js");
+        // Node treats a bare `.js` as CommonJS, so the check imports a `.mjs`
+        // copy; opencode loads the `.js` as ESM itself.
+        let module = dir.path().join("orca-status.mjs");
+        std::fs::copy(&plugin, &module).expect("copy the plugin");
+        let endpoint = dir
+            .path()
+            .join("agent-sessions/agent_node/hook-endpoint.env");
+        let script = dir.path().join("check.mjs");
+        std::fs::write(&script, NODE_CHECK).expect("write the node check");
+        let output = std::process::Command::new(node)
+            .arg(&script)
+            .arg(&module)
+            .arg(&endpoint)
+            .output()
+            .expect("run the bundled node");
+        assert!(
+            output.status.success(),
+            "node check failed: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }

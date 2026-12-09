@@ -141,6 +141,10 @@ impl AgentHooks {
     /// Re-register the tokens of sessions that outlived a runtime restart, and
     /// point their endpoint files at this process's port. A launched agent that
     /// kept running keeps reporting without being restarted.
+    ///
+    /// Sessions that ended (`done`) or whose terminal exited are skipped: their
+    /// `SessionEnd`/exit already unregistered the token, and re-registering it
+    /// here would undo that after every restart.
     pub fn restore(&self) {
         if self.port == 0 {
             return;
@@ -153,6 +157,9 @@ impl AgentHooks {
             return;
         };
         for row in sessions {
+            if matches!(row.status.as_str(), "done" | "exited") {
+                continue;
+            }
             let Ok(Some(terminal)) = orca_store::terminals::find(connection, &row.terminal_handle)
             else {
                 continue;
@@ -627,5 +634,100 @@ mod tests {
         assert!(hooks.binding_for("token-a", "pk1").is_some());
         assert!(hooks.binding_for("token-b", "pk1").is_none());
         assert!(hooks.binding_for("token-a", "pk2").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Listener caps: 64 connections, 1 MiB body, 16 KiB header, read timeout
+    // -----------------------------------------------------------------------
+
+    /// Serve one connection over loopback and parse the request the server side
+    /// sees. The writer keeps the socket open so a partial request can be read.
+    async fn request_from_bytes(bytes: Vec<u8>) -> Option<Request> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let writer = tokio::spawn(async move {
+            if let Ok(mut stream) = TcpStream::connect(address).await {
+                let _ = stream.write_all(&bytes).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let request = read_request(&mut stream).await.expect("read a request");
+        writer.abort();
+        request
+    }
+
+    #[tokio::test]
+    async fn an_oversized_header_block_is_refused() {
+        let mut bytes = b"GET /hook/claude HTTP/1.1\r\n".to_vec();
+        for _ in 0..2_000 {
+            bytes.extend_from_slice(b"X-Filler: 0123456789abcdef\r\n");
+        }
+        assert!(
+            bytes.len() > MAX_HEADER_BYTES,
+            "the test must exceed the header cap"
+        );
+        // No `\r\n\r\n`: the listener must stop at its header cap, not read on.
+        assert!(request_from_bytes(bytes).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_body_larger_than_one_mebibyte_is_truncated() {
+        let mut bytes = format!(
+            "POST /hook/claude HTTP/1.1\r\nHost: x\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES * 2
+        )
+        .into_bytes();
+        bytes.extend(std::iter::repeat_n(b'x', MAX_BODY_BYTES));
+        let request = request_from_bytes(bytes).await.expect("a request");
+        assert_eq!(request.body.len(), MAX_BODY_BYTES);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_listener_refuses_more_than_its_connection_cap() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hooks = AgentHooks::start(dir.path().to_path_buf())
+            .await
+            .expect("start the listener");
+        let address = (std::net::Ipv4Addr::LOCALHOST, hooks.port());
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(TcpStream::connect(address).await.expect("connect"));
+        }
+        // Let the accept loop take a permit for each held connection.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut extra = TcpStream::connect(address).await.expect("connect one more");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), extra.read_to_end(&mut response))
+            .await
+            .expect("a response before the read timeout")
+            .expect("read the refusal");
+        assert!(
+            String::from_utf8_lossy(&response).contains("503 Service Unavailable"),
+            "the 65th connection must be refused: {}",
+            String::from_utf8_lossy(&response)
+        );
+        drop(held);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_connection_is_dropped_at_the_read_timeout() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hooks = AgentHooks::start(dir.path().to_path_buf())
+            .await
+            .expect("start the listener");
+        let address = (std::net::Ipv4Addr::LOCALHOST, hooks.port());
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let mut buffer = [0u8; 16];
+        let read = tokio::time::timeout(
+            READ_TIMEOUT + Duration::from_secs(5),
+            stream.read(&mut buffer),
+        )
+        .await
+        .expect("the listener must close the connection")
+        .expect("read");
+        assert_eq!(read, 0, "the listener closes a silent connection");
     }
 }

@@ -167,6 +167,7 @@ async fn start_session(
             port: context.hooks.port(),
             model: request.model.as_deref(),
             effort: request.effort.as_deref(),
+            opencode_major: None,
         };
         agent_launch::prepare(request.agent, &launch_context).map_err(|error| {
             RpcError::new(
@@ -411,10 +412,16 @@ async fn read(context: HandlerContext, params: Option<Value>) -> Result<Value, R
 ///
 /// * claude: `~/.claude/projects/…`
 /// * codex: `~/.codex/sessions/…` and `~/.codex/archived_sessions/…`
-/// * opencode: `~/.local/share/opencode/storage/…`
+/// * opencode: `~/.local/share/opencode/storage/…` (listed for completeness;
+///   opencode stores JSON rather than `.jsonl`, so nothing there is read)
 ///
 /// Anything else — `/etc/passwd`, `~/.ssh/id_rsa`, a lexical `..` escape, a
 /// symlink out of the root — is never opened.
+///
+/// The roots come from `$HOME` alone. A user-set `CLAUDE_CONFIG_DIR` or
+/// `CODEX_HOME` is honoured by the agent itself but **not** by this lookup, so a
+/// transcript moved by one of those variables is not read (a documented
+/// departure in `docs/protocol/capability-matrix.md` §7).
 fn transcript_entries(row: &agents::AgentSessionRow) -> Vec<Value> {
     let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
         return Vec::new();

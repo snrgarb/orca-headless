@@ -410,6 +410,7 @@ fn insert_terminal_row(
         port: context.hooks.port(),
         model: None,
         effort: None,
+        opencode_major: None,
     };
     // The same per-launch hook wiring an `agent.launch` gets: claude a
     // `--settings` file, opencode the plugin content config. A real claude
@@ -1240,23 +1241,26 @@ async fn send(context: HandlerContext, params: Option<Value>) -> Result<Value, R
     let Some(pty_id) = row.pty_id.as_deref() else {
         return Ok(refused(&row.handle, "the terminal has exited"));
     };
+    // Mark working *before* the write. An agent can report idle the instant it
+    // reads the input; marking afterwards would overwrite that idle with
+    // `working` and make the next `tui-idle` wait run to its timeout.
+    let previous_status = mark_agent_working(&context, &row.handle);
     match daemon.write(pty_id, &payload).await {
-        Ok(()) => {
-            // A stale `idle` must not satisfy a `tui-idle` wait that starts right
-            // after this input: the agent has not reacted yet.
-            mark_agent_working(&context, &row.handle);
-            Ok(json!({
-                "send": {
-                    "accepted": true,
-                    "handle": row.handle,
-                    "bytesWritten": bytes_written,
-                }
-            }))
-        }
+        Ok(()) => Ok(json!({
+            "send": {
+                "accepted": true,
+                "handle": row.handle,
+                "bytesWritten": bytes_written,
+            }
+        })),
         Err(error) if pty_is_missing(&error) || is_pty_exited(&error) => {
+            restore_agent_status(&context, &row.handle, previous_status.as_deref());
             Ok(refused(&row.handle, "the terminal has exited"))
         }
-        Err(error) => Ok(refused(&row.handle, &pty_error(error).message)),
+        Err(error) => {
+            restore_agent_status(&context, &row.handle, previous_status.as_deref());
+            Ok(refused(&row.handle, &pty_error(error).message))
+        }
     }
 }
 
@@ -1276,9 +1280,25 @@ fn refused(handle: &str, reason: &str) -> Value {
     })
 }
 
-/// Mark the agent hosted by a terminal as working after new input, so an idle
-/// status observed before the input cannot satisfy the next `tui-idle` wait.
-fn mark_agent_working(context: &HandlerContext, handle: &str) {
+/// Mark the agent hosted by a terminal as working before new input, so a stale
+/// `idle` observed before the input cannot satisfy the next `tui-idle` wait.
+/// Returns the status it replaced so a failed write can put it back.
+fn mark_agent_working(context: &HandlerContext, handle: &str) -> Option<String> {
+    let store = open_store(context).ok()?;
+    let connection = store.connection();
+    let session = agents::find_by_terminal(connection, handle)
+        .ok()
+        .flatten()?;
+    let previous = session.status;
+    let _ = agents::set_status(connection, &session.id, "working", now());
+    Some(previous)
+}
+
+/// Undo [`mark_agent_working`] when the PTY write never reached the agent.
+fn restore_agent_status(context: &HandlerContext, handle: &str, status: Option<&str>) {
+    let Some(status) = status else {
+        return;
+    };
     let Ok(store) = open_store(context) else {
         return;
     };
@@ -1286,7 +1306,7 @@ fn mark_agent_working(context: &HandlerContext, handle: &str) {
     let Ok(Some(session)) = agents::find_by_terminal(connection, handle) else {
         return;
     };
-    let _ = agents::set_status(connection, &session.id, "working", now());
+    let _ = agents::set_status(connection, &session.id, status, now());
 }
 
 /// Drop a closed terminal's hook token. The listener is shared, so this is the
