@@ -231,8 +231,21 @@ where
         .map(str::to_owned);
 
     if let Some(request_id) = request_id.as_deref() {
-        if let Some(stored) = stored_outcome(context, request_id)? {
-            return Ok(stored);
+        if let Some(outcome) = lookup_request(context, request_id, method)? {
+            match outcome {
+                StoredOutcome::Completed(value) => return Ok(value),
+                StoredOutcome::Failed(error) => return Err(error),
+                StoredOutcome::Pending => {
+                    // Another connection claimed the same id a moment ago. Its
+                    // effect is not finished, so tell the caller to retry
+                    // rather than run it twice.
+                    return Err(RpcError::new(
+                        "runtime_busy",
+                        "This orchestration request is still being applied. Retry the same request id.",
+                    )
+                    .with_data(serde_json::json!({"orchestrationRequestId": request_id})));
+                }
+            }
         }
         let opened = {
             let store = open_store(context)?;
@@ -245,43 +258,27 @@ where
             .map_err(store_error)?
         };
         if !opened {
-            // Another connection claimed the same id a moment ago. Its effect
-            // is not finished, so tell the caller to retry rather than run it
-            // twice.
-            if let Some(stored) = stored_outcome(context, request_id)? {
-                return Ok(stored);
+            // A concurrent caller inserted the row between our read and the
+            // `INSERT OR IGNORE`; re-read so a method mismatch is still caught.
+            if let Some(outcome) = lookup_request(context, request_id, method)? {
+                match outcome {
+                    StoredOutcome::Completed(value) => return Ok(value),
+                    StoredOutcome::Failed(error) => return Err(error),
+                    StoredOutcome::Pending => {
+                        return Err(RpcError::new(
+                            "runtime_busy",
+                            "This orchestration request is still being applied. Retry the same request id.",
+                        )
+                        .with_data(serde_json::json!({"orchestrationRequestId": request_id})));
+                    }
+                }
             }
-            return Err(RpcError::new(
-                "runtime_busy",
-                "This orchestration request is still being applied. Retry the same request id.",
-            )
-            .with_data(serde_json::json!({"orchestrationRequestId": request_id})));
         }
     }
 
     let outcome = handler(context.clone(), params).await;
     if let Some(request_id) = request_id.as_deref() {
         record_outcome(context, request_id, &outcome)?;
-        if let Ok(value) = &outcome {
-            if let Some(dispatch_id) =
-                value.get("dispatchId").and_then(Value::as_str).or_else(|| {
-                    value
-                        .get("dispatch")
-                        .and_then(|d| d.get("id"))
-                        .and_then(Value::as_str)
-                })
-            {
-                let store = open_store(context)?;
-                let _ = orca_store::orchestration::finish_request(
-                    store.connection(),
-                    request_id,
-                    None,
-                    None,
-                    Some(dispatch_id),
-                    crate::time::now_millis(),
-                );
-            }
-        }
     }
     outcome
 }
@@ -298,36 +295,56 @@ fn require_contract(call: &CallContext) -> Result<(), RpcError> {
     }
 }
 
-fn stored_outcome(context: &HandlerContext, request_id: &str) -> Result<Option<Value>, RpcError> {
+/// What a previously seen request id means for this call.
+enum StoredOutcome {
+    Completed(Value),
+    Failed(RpcError),
+    Pending,
+}
+
+/// Read a stored receipt, checking that the method matches.
+///
+/// Stock hashes the params too; without a params column this build compares the
+/// method, which catches a request id reused across different mutations.
+fn lookup_request(
+    context: &HandlerContext,
+    request_id: &str,
+    method: &str,
+) -> Result<Option<StoredOutcome>, RpcError> {
     let store = open_store(context)?;
     let Some(row) = orca_store::orchestration::find_request(store.connection(), request_id)
         .map_err(store_error)?
     else {
         return Ok(None);
     };
-    match row.state.as_str() {
-        "completed" => {
-            let result = row
-                .result
+    if row.method != method {
+        return Err(request_mismatch(request_id));
+    }
+    Ok(Some(match row.state.as_str() {
+        "completed" => StoredOutcome::Completed(
+            row.result
                 .as_deref()
                 .and_then(|text| serde_json::from_str(text).ok())
-                .unwrap_or(Value::Null);
-            Ok(Some(result))
-        }
-        "failed" => {
-            let error = row
-                .error
+                .unwrap_or(Value::Null),
+        ),
+        "failed" => StoredOutcome::Failed(
+            row.error
                 .as_deref()
                 .and_then(|text| serde_json::from_str::<RpcError>(text).ok())
                 .unwrap_or_else(|| {
                     RpcError::new(codes::INTERNAL_ERROR, "the stored request failed")
-                });
-            Err(error)
-        }
-        _ => Ok(None),
-    }
+                }),
+        ),
+        _ => StoredOutcome::Pending,
+    }))
 }
 
+fn request_mismatch(request_id: &str) -> RpcError {
+    RpcError::new(
+        "request_mismatch",
+        format!("Mutation request {request_id} was already used with different input."),
+    )
+}
 fn record_outcome(
     context: &HandlerContext,
     request_id: &str,
@@ -344,12 +361,18 @@ fn record_outcome(
                     format!("could not store the request result: {error}"),
                 )
             })?;
+            let dispatch_id = value.get("dispatchId").and_then(Value::as_str).or_else(|| {
+                value
+                    .get("dispatch")
+                    .and_then(|dispatch| dispatch.get("id"))
+                    .and_then(Value::as_str)
+            });
             orca_store::orchestration::finish_request(
                 connection,
                 request_id,
                 Some(&result),
                 None,
-                None,
+                dispatch_id,
                 now,
             )
             .map_err(store_error)

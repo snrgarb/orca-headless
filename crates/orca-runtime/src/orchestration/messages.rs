@@ -112,18 +112,22 @@ pub async fn send(context: HandlerContext, params: Map<String, Value>) -> Result
         params::optional_str(&params, "priority")?.unwrap_or_else(|| "normal".to_owned());
     let explicit_run = params::optional_str(&params, "run")?;
     let thread_id = params::optional_str(&params, "threadId")?;
+    let sender_pane = params::optional_str(&params, "senderPaneKey")?;
 
     if kind == "worker_done" {
         return settle_worker_done(
             &context,
-            &from,
-            to.as_deref(),
-            subject.as_deref(),
-            body.as_deref(),
-            payload.as_deref(),
-            priority.as_str(),
-            thread_id.as_deref(),
-            explicit_run.as_deref(),
+            WorkerReport {
+                from: &from,
+                sender_pane: sender_pane.as_deref(),
+                to: to.as_deref(),
+                subject: subject.as_deref(),
+                body: body.as_deref(),
+                payload: payload.as_deref(),
+                priority: &priority,
+                thread_id: thread_id.as_deref(),
+                explicit_run: explicit_run.as_deref(),
+            },
         )
         .await;
     }
@@ -150,7 +154,24 @@ pub async fn send(context: HandlerContext, params: Map<String, Value>) -> Result
     let dispatch = match to.as_deref() {
         Some(to) if to.starts_with("dispatch:") => {
             let id = &to["dispatch:".len()..];
-            lookup_dispatch(&context, id)?
+            let row = lookup_dispatch(&context, id)?.ok_or_else(|| {
+                RpcError::new(
+                    "dispatch_not_found",
+                    format!("Dispatch {id} was not found."),
+                )
+            })?;
+            if !dispatch_is_active(&row.status) {
+                // Stock refuses rather than accepting mail nobody will read.
+                return Err(RpcError::new(
+                    "dispatch_inactive",
+                    format!(
+                        "Dispatch {id} is {}; its worker will never read that mailbox. \
+                         Send to run:{} instead, or start a new Dispatch for follow-up work.",
+                        row.status, row.run_id
+                    ),
+                ));
+            }
+            Some(row)
         }
         Some(to) if to.starts_with("run:") => None,
         Some(to) => dispatch_for_terminal(&context, to)?,
@@ -170,35 +191,70 @@ pub async fn send(context: HandlerContext, params: Map<String, Value>) -> Result
             .and_then(|row| row.creator_handle.clone())
             .or_else(|| run.as_ref().and_then(|run| run.bound_handle.clone())),
     };
+    let run_id = dispatch
+        .as_ref()
+        .map(|row| row.run_id.clone())
+        .or_else(|| run.as_ref().map(|run| run.id.clone()));
+    send_direct(
+        &context,
+        Outgoing {
+            from: &from,
+            recipient: recipient.as_deref(),
+            run_id: run_id.as_deref(),
+            kind: &kind,
+            subject: subject.as_deref(),
+            body: body.as_deref(),
+            payload: payload.as_deref(),
+            priority: &priority,
+            thread_id: thread_id.as_deref(),
+        },
+    )
+    .await
+}
 
+/// A Dispatch whose worker can still read its mailbox.
+fn dispatch_is_active(status: &str) -> bool {
+    matches!(status, "starting" | "running" | "dispatched")
+}
+
+/// One direct (non-group) message, after its target has been resolved.
+struct Outgoing<'a> {
+    from: &'a str,
+    recipient: Option<&'a str>,
+    run_id: Option<&'a str>,
+    kind: &'a str,
+    subject: Option<&'a str>,
+    body: Option<&'a str>,
+    payload: Option<&'a str>,
+    priority: &'a str,
+    thread_id: Option<&'a str>,
+}
+
+async fn send_direct(context: &HandlerContext, message: Outgoing<'_>) -> Result<Value, RpcError> {
     let row = {
-        let store = open_store(&context)?;
+        let store = open_store(context)?;
         let connection = store.connection();
-        let run_id = dispatch
-            .as_ref()
-            .map(|row| row.run_id.clone())
-            .or_else(|| run.as_ref().map(|run| run.id.clone()));
         let row = insert_message(
             connection,
             NewMessage {
-                run_id: run_id.as_deref(),
-                from: &from,
-                to: recipient.as_deref(),
-                kind: &kind,
-                subject: subject.as_deref(),
-                body: body.as_deref(),
-                payload: payload.as_deref(),
-                priority: &priority,
-                thread_id: thread_id.as_deref(),
+                run_id: message.run_id,
+                from: message.from,
+                to: message.recipient,
+                kind: message.kind,
+                subject: message.subject,
+                body: message.body,
+                payload: message.payload,
+                priority: message.priority,
+                thread_id: message.thread_id,
             },
         )?;
-        if let Some(recipient) = recipient.as_deref() {
+        if let Some(recipient) = message.recipient {
             let delivery = new_id(crate::ids::delivery_id())?;
             orchestration::insert_delivery(
                 connection,
                 &delivery,
                 &row.id,
-                run_id.as_deref(),
+                message.run_id,
                 Some(recipient),
                 time::now_millis(),
             )
@@ -207,9 +263,9 @@ pub async fn send(context: HandlerContext, params: Map<String, Value>) -> Result
         row
     };
 
-    wake::signal_new_mail(&context);
-    if let Some(recipient) = recipient.as_deref() {
-        wake::deliver_wake(&context, recipient, 1).await?;
+    wake::signal_new_mail(context);
+    if let Some(recipient) = message.recipient {
+        let _ = wake::deliver_wake(context, recipient, 1).await;
     }
     Ok(json!({
         "message": { "id": row.id, "run_id": row.run_id, "from_handle": row.from_handle },
@@ -421,143 +477,395 @@ fn group_recipients(
 // worker_done
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-async fn settle_worker_done(
-    context: &HandlerContext,
-    from: &str,
-    to: Option<&str>,
-    subject: Option<&str>,
-    body: Option<&str>,
-    payload: Option<&str>,
-    priority: &str,
-    thread_id: Option<&str>,
-    explicit_run: Option<&str>,
-) -> Result<Value, RpcError> {
-    let payload_json: Option<Value> = payload.and_then(|text| serde_json::from_str(text).ok());
-    let payload_dispatch = payload_json
-        .as_ref()
-        .and_then(|value| value.get("dispatchId"))
-        .and_then(Value::as_str);
-    let payload_task = payload_json
-        .as_ref()
-        .and_then(|value| value.get("taskId"))
-        .and_then(Value::as_str);
-    let outcome = payload_json
-        .as_ref()
-        .and_then(|value| value.get("outcome"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| "succeeded".to_owned());
-    if outcome != "succeeded" && outcome != "failed" {
-        return Err(params::invalid(
-            "payload.outcome",
-            "must be succeeded or failed for worker_done",
+/// The incoming worker report, before any store lookup.
+struct WorkerReport<'a> {
+    from: &'a str,
+    sender_pane: Option<&'a str>,
+    to: Option<&'a str>,
+    subject: Option<&'a str>,
+    body: Option<&'a str>,
+    payload: Option<&'a str>,
+    priority: &'a str,
+    thread_id: Option<&'a str>,
+    explicit_run: Option<&'a str>,
+}
+
+/// A validated `worker_done` payload, stock's `CQS` checks.
+#[derive(Debug)]
+struct ReportPayload {
+    task_id: String,
+    dispatch_id: String,
+    outcome: String,
+    files_modified: Vec<String>,
+    report_path: Option<String>,
+}
+
+fn parse_report(payload: Option<&str>) -> Result<ReportPayload, (&'static str, String)> {
+    let Some(text) = payload else {
+        return Err((
+            "invalid_payload",
+            "worker_done requires a JSON object payload.".to_owned(),
+        ));
+    };
+    let value: Value = serde_json::from_str(text).map_err(|_| {
+        (
+            "invalid_payload",
+            "worker_done requires a JSON object payload.".to_owned(),
+        )
+    })?;
+    if !value.is_object() {
+        return Err((
+            "invalid_payload",
+            "worker_done requires a JSON object payload.".to_owned(),
         ));
     }
+    let task_id = value
+        .get("taskId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ("missing_task_id", "worker_done requires taskId.".to_owned()))?
+        .to_owned();
+    let dispatch_id = value
+        .get("dispatchId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            (
+                "missing_dispatch_id",
+                "worker_done requires dispatchId.".to_owned(),
+            )
+        })?
+        .to_owned();
+    let outcome = value
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if outcome != "succeeded" && outcome != "failed" {
+        return Err((
+            "invalid_outcome",
+            "worker_done requires outcome=succeeded or outcome=failed.".to_owned(),
+        ));
+    }
+    let files_modified = value
+        .get("filesModified")
+        .and_then(Value::as_array)
+        .filter(|files| files.iter().all(Value::is_string))
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let report_path = value
+        .get("reportPath")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(ReportPayload {
+        task_id,
+        dispatch_id,
+        outcome,
+        files_modified,
+        report_path,
+    })
+}
 
-    let dispatch = {
-        let store = open_store(context)?;
-        let connection = store.connection();
-        let by_payload = match payload_dispatch {
-            Some(id) => orchestration::find_dispatch(connection, id).map_err(store_error)?,
-            None => None,
-        };
-        let dispatch = match by_payload {
-            Some(row) => Some(row),
-            None => orchestration::dispatch_for_terminal(connection, from).map_err(store_error)?,
-        };
-        let Some(dispatch) = dispatch else {
-            return Err(RpcError::new(
-                codes::INVALID_ARGUMENT,
-                format!("no Dispatch is assigned to terminal {from:?}; worker_done must come from its worker"),
-            ));
-        };
-        let assigned = dispatch.assignee_handle.as_deref() == Some(from)
-            || dispatch.terminal_handle.as_deref() == Some(from);
-        if !assigned {
-            return Err(RpcError::new(
-                codes::INVALID_ARGUMENT,
-                format!(
-                    "Dispatch {} is not assigned to terminal {from:?}",
-                    dispatch.id
-                ),
-            ));
-        }
-        if let Some(task) = payload_task {
-            if task != dispatch.task_id {
-                return Err(params::invalid(
-                    "payload.taskId",
-                    "does not match the sender's Dispatch",
-                ));
-            }
-        }
-        dispatch
-    };
+/// The stable leaf id of a `tab:<uuid>` pane key, stock's `Ie`.
+fn pane_leaf(key: &str) -> Option<&str> {
+    let (tab, leaf) = key.split_once(':')?;
+    if tab.is_empty() || leaf.is_empty() || leaf.contains(':') || !is_uuid(leaf) {
+        return None;
+    }
+    Some(leaf)
+}
 
-    let status = if outcome == "succeeded" {
+fn is_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        let ok = match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            14 => matches!(byte, b'1'..=b'5'),
+            19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+            _ => byte.is_ascii_hexdigit(),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Stock's `PQS`: two pane keys name the same pane when they are equal or when
+/// both carry the same stable leaf id under different tab prefixes.
+fn pane_keys_match(expected: &str, sender: &str) -> bool {
+    if expected == sender {
+        return true;
+    }
+    match (pane_leaf(expected), pane_leaf(sender)) {
+        (Some(expected), Some(sender)) => expected == sender,
+        _ => false,
+    }
+}
+
+fn rejected(code: &str, reason: String) -> Value {
+    json!({
+        "lifecycle": { "action": "rejected", "code": code, "reason": reason },
+        "warnings": [],
+    })
+}
+
+/// The verdict on a worker report before anything is written.
+enum ReportCheck {
+    /// The report is refused; the value is the lifecycle rejection.
+    Rejected(Value),
+    /// The same settlement already happened; no writes are needed.
+    Duplicate(Value),
+    /// The report is valid and may be recorded.
+    Proceed {
+        dispatch: Box<DispatchRow>,
+        payload: ReportPayload,
+    },
+}
+
+/// Validate a report in the order stock's `worker_done` settle does: payload,
+/// task, dispatch, task/dispatch pairing, sender binding, duplicate, dispatch
+/// activity, a competing live dispatch and finally staleness.
+fn check_report(
+    connection: &orca_store::rusqlite::Connection,
+    report: &WorkerReport<'_>,
+    payload: ReportPayload,
+) -> Result<ReportCheck, RpcError> {
+    let outcome = payload.outcome.as_str();
+    let expected = if outcome == "succeeded" {
         "completed"
     } else {
         "failed"
     };
-    let recipient = to
+
+    let Some(task) = orchestration::find_task(connection, &payload.task_id).map_err(store_error)?
+    else {
+        return Ok(ReportCheck::Rejected(rejected(
+            "unknown_task",
+            format!("worker_done references unknown task {}.", payload.task_id),
+        )));
+    };
+    let Some(dispatch) =
+        orchestration::find_dispatch(connection, &payload.dispatch_id).map_err(store_error)?
+    else {
+        return Ok(ReportCheck::Rejected(rejected(
+            "unknown_dispatch",
+            format!(
+                "worker_done references unknown dispatch {}.",
+                payload.dispatch_id
+            ),
+        )));
+    };
+    if dispatch.task_id != payload.task_id {
+        return Ok(ReportCheck::Rejected(rejected(
+            "task_dispatch_mismatch",
+            format!(
+                "worker_done dispatch {} belongs to {}, not {}.",
+                payload.dispatch_id, dispatch.task_id, payload.task_id
+            ),
+        )));
+    }
+
+    // Bind the sender the way stock `L6n` does: a pane key when the assignee
+    // has one, otherwise the handle.
+    let assignee_pane = match dispatch.assignee_handle.as_deref() {
+        Some(handle) => orca_store::terminals::find(connection, handle)
+            .map_err(store_error)?
+            .map(|terminal| terminal.pane_key),
+        None => None,
+    };
+    let sender_pane = match report.sender_pane.filter(|pane| !pane.is_empty()) {
+        Some(pane) => Some(pane.to_owned()),
+        None => orca_store::terminals::find(connection, report.from)
+            .map_err(store_error)?
+            .map(|terminal| terminal.pane_key),
+    };
+    let bound = match assignee_pane.as_deref() {
+        Some(pane) => sender_pane
+            .as_deref()
+            .is_some_and(|sender| pane_keys_match(pane, sender)),
+        None => dispatch.assignee_handle.as_deref() == Some(report.from),
+    };
+    if !bound {
+        let reason = format!(
+            "dispatch {} expected handle {}, pane {}; received handle {}, pane {}",
+            dispatch.id,
+            dispatch.assignee_handle.as_deref().unwrap_or("<unknown>"),
+            assignee_pane.as_deref().unwrap_or("<legacy>"),
+            report.from,
+            sender_pane.as_deref().unwrap_or("<missing>"),
+        );
+        return Ok(ReportCheck::Rejected(rejected(
+            "sender_not_assignee",
+            reason,
+        )));
+    }
+
+    // A report that arrives after the same settlement is a no-op, not an
+    // error: the CLI verifies a duplicate as a valid lifecycle.
+    if dispatch.status == expected && task.status == expected {
+        return Ok(ReportCheck::Duplicate(json!({
+            "lifecycle": {
+                "action": "settled",
+                "outcome": outcome,
+                "duplicate": true,
+            },
+            "warnings": [],
+        })));
+    }
+    if !dispatch_is_active(&dispatch.status) {
+        return Ok(ReportCheck::Rejected(rejected(
+            "inactive_dispatch",
+            format!(
+                "inactive dispatch {}: it or task {} is already settled.",
+                dispatch.id, dispatch.task_id
+            ),
+        )));
+    }
+    if let Some(other) =
+        orchestration::other_active_dispatch(connection, &dispatch.task_id, &dispatch.id)
+            .map_err(store_error)?
+    {
+        return Ok(ReportCheck::Rejected(rejected(
+            "inactive_dispatch",
+            format!(
+                "Task {} still has active supervised Dispatch {}; stop or settle it before completing {}.",
+                dispatch.task_id, other.id, dispatch.id
+            ),
+        )));
+    }
+    if let Some(current) = orchestration::current_active_dispatch(connection, &dispatch.task_id)
+        .map_err(store_error)?
+    {
+        if current.id != dispatch.id {
+            return Ok(ReportCheck::Rejected(rejected(
+                "stale_dispatch",
+                format!(
+                    "Dispatch {} is not the current dispatch for task {}.",
+                    dispatch.id, dispatch.task_id
+                ),
+            )));
+        }
+    }
+
+    Ok(ReportCheck::Proceed {
+        dispatch: Box::new(dispatch),
+        payload,
+    })
+}
+
+/// Record a validated report: the message, the Task and the Dispatch, in one
+/// transaction. Returns the message id, its Run and its recipient.
+fn write_report(
+    connection: &orca_store::rusqlite::Connection,
+    report: &WorkerReport<'_>,
+    payload: &ReportPayload,
+    dispatch: &DispatchRow,
+) -> Result<(String, String, Option<String>), RpcError> {
+    let outcome = payload.outcome.as_str();
+    let expected = if outcome == "succeeded" {
+        "completed"
+    } else {
+        "failed"
+    };
+    let recipient = report
+        .to
         .map(str::to_owned)
         .or_else(|| dispatch.creator_handle.clone());
-    let run_id = explicit_run
+    let run_id = report
+        .explicit_run
         .map(str::to_owned)
         .unwrap_or_else(|| dispatch.run_id.clone());
-    let message = {
+    let now = time::now_millis();
+    let row = insert_message(
+        connection,
+        NewMessage {
+            run_id: Some(&run_id),
+            from: report.from,
+            to: recipient.as_deref(),
+            kind: "worker_done",
+            subject: report.subject,
+            body: report.body,
+            payload: report.payload,
+            priority: report.priority,
+            thread_id: report.thread_id,
+        },
+    )?;
+    let task_result = json!({
+        "provenance": "worker_report",
+        "outcome": outcome,
+        "messageId": row.id,
+        "reportedBy": report.from,
+        "subject": report.subject,
+        "body": report.body,
+        "completedBy": report.from,
+        "filesModified": payload.files_modified,
+        "reportPath": payload.report_path,
+        "completedAt": now,
+        "dispatchId": dispatch.id,
+        "taskId": dispatch.task_id,
+    })
+    .to_string();
+    orchestration::set_task_status(
+        connection,
+        &dispatch.task_id,
+        expected,
+        Some(&task_result),
+        now,
+    )
+    .map_err(store_error)?;
+    orchestration::set_dispatch_status(
+        connection,
+        &dispatch.id,
+        expected,
+        Some(outcome),
+        None,
+        now,
+    )
+    .map_err(store_error)?;
+    Ok((row.id, run_id, recipient))
+}
+
+async fn settle_worker_done(
+    context: &HandlerContext,
+    report: WorkerReport<'_>,
+) -> Result<Value, RpcError> {
+    let payload = match parse_report(report.payload) {
+        Ok(payload) => payload,
+        Err((code, reason)) => return Ok(rejected(code, reason)),
+    };
+    let outcome = payload.outcome.clone();
+    let (message_id, run_id, recipient) = {
         let store = open_store(context)?;
         let connection = store.connection();
-        let row = insert_message(
-            connection,
-            NewMessage {
-                run_id: Some(&run_id),
-                from,
-                to: recipient.as_deref(),
-                kind: "worker_done",
-                subject,
-                body,
-                payload,
-                priority,
-                thread_id,
-            },
-        )?;
-        let task_result = json!({
-            "provenance": "worker_report",
-            "outcome": outcome,
-            "messageId": row.id,
-            "reportedBy": from,
-            "dispatchId": dispatch.id,
-            "taskId": dispatch.task_id,
-        })
-        .to_string();
-        orchestration::set_task_status(
-            connection,
-            &dispatch.task_id,
-            status,
-            Some(&task_result),
-            time::now_millis(),
-        )
-        .map_err(store_error)?;
-        orchestration::set_dispatch_status(
-            connection,
-            &dispatch.id,
-            status,
-            Some(&outcome),
-            None,
-            time::now_millis(),
-        )
-        .map_err(store_error)?;
-        row
+        match check_report(connection, &report, payload)? {
+            ReportCheck::Rejected(value) | ReportCheck::Duplicate(value) => return Ok(value),
+            ReportCheck::Proceed { dispatch, payload } => {
+                write_report(connection, &report, &payload, &dispatch)?
+            }
+        }
     };
 
     wake::signal_new_mail(context);
     if let Some(recipient) = recipient.as_deref() {
-        wake::deliver_wake(context, recipient, 1).await?;
+        let _ = wake::deliver_wake(context, recipient, 1).await;
     }
     Ok(json!({
-        "message": { "id": message.id, "run_id": message.run_id, "from_handle": message.from_handle },
-        "lifecycle": { "action": "settled", "outcome": outcome },
+        "message": {
+            "id": message_id,
+            "run_id": run_id,
+            "from_handle": report.from,
+        },
+        "lifecycle": { "action": "settled", "outcome": outcome, "duplicate": false },
         "warnings": [],
     }))
 }
@@ -988,4 +1296,65 @@ pub async fn approval_answer(
         "reasonMessageId": row.id,
         "warnings": [],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_keys_name_the_same_pane_across_tabs_only_with_a_uuid_leaf() {
+        let leaf = "6f1c2b7e-3a41-4c8e-9f2d-0a1b2c3d4e5f";
+        assert!(pane_keys_match(
+            &format!("tab_1:{leaf}"),
+            &format!("tab_1:{leaf}")
+        ));
+        assert!(pane_keys_match(
+            &format!("tab_1:{leaf}"),
+            &format!("tab_2:{leaf}")
+        ));
+        // A key that is not `tab:<uuid>` only matches itself, like stock's `Ie`.
+        assert!(!pane_keys_match("pane-1", "pane-2"));
+        assert!(pane_keys_match("pane-1", "pane-1"));
+        assert!(!pane_keys_match(
+            &format!("tab_1:{leaf}"),
+            "tab_1:not-a-uuid"
+        ));
+    }
+
+    #[test]
+    fn a_report_is_validated_in_stock_order() {
+        assert_eq!(parse_report(None).unwrap_err().0, "invalid_payload");
+        assert_eq!(
+            parse_report(Some("not json")).unwrap_err().0,
+            "invalid_payload"
+        );
+        assert_eq!(parse_report(Some("[]")).unwrap_err().0, "invalid_payload");
+        assert_eq!(
+            parse_report(Some(r#"{"dispatchId":"d","outcome":"succeeded"}"#))
+                .unwrap_err()
+                .0,
+            "missing_task_id"
+        );
+        assert_eq!(
+            parse_report(Some(r#"{"taskId":"t","outcome":"succeeded"}"#))
+                .unwrap_err()
+                .0,
+            "missing_dispatch_id"
+        );
+        assert_eq!(
+            parse_report(Some(r#"{"taskId":"t","dispatchId":"d","outcome":"done"}"#))
+                .unwrap_err()
+                .0,
+            "invalid_outcome"
+        );
+        let report = parse_report(Some(
+            r#"{"taskId":"t","dispatchId":"d","outcome":"failed","filesModified":["a",7]}"#,
+        ))
+        .expect("valid report");
+        assert_eq!(report.task_id, "t");
+        assert_eq!(report.outcome, "failed");
+        // A mixed list is dropped whole, as stock does with `every(isString)`.
+        assert!(report.files_modified.is_empty());
+    }
 }

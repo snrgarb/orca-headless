@@ -32,8 +32,8 @@ fn find_dispatch(context: &HandlerContext, id: &str) -> Result<DispatchRow, RpcE
         .map_err(store_error)?
         .ok_or_else(|| {
             RpcError::new(
-                codes::INVALID_ARGUMENT,
-                format!("no Dispatch {id:?}; run `orca orchestration worker-list`"),
+                "dispatch_not_found",
+                format!("Dispatch {id} was not found."),
             )
         })
 }
@@ -71,28 +71,104 @@ pub async fn start(context: HandlerContext, params: Map<String, Value>) -> Resul
         Some("new-child" | "new-top-level")
     );
     let worktree = resolve_worktree(&context, &params, &task).await?;
-    let agent_name = params::required_str(&params, "agent")?;
+    let launch = parse_launch(&params)?;
+    let timeout = launch.timeout;
+    let launched = launch_worker(&context, &task, &run, &worktree, caller.clone(), launch).await?;
+
+    let ready = terminal::wait_idle(&context, &launched.handle, timeout).await?;
+    let mut dispatch = {
+        let store = open_store(&context)?;
+        orchestration::find_dispatch(store.connection(), &launched.dispatch.id)
+            .map_err(store_error)?
+            .unwrap_or(launched.dispatch)
+    };
+    if !ready {
+        dispatch.error = Some(format!(
+            "the agent did not report readiness within {} ms",
+            timeout.as_millis()
+        ));
+    }
+
+    let text = build_preamble(&task, &dispatch);
+    let wrote = terminal::send_agent_prompt(&context, &launched.handle, &text).await?;
+    if !wrote {
+        fail_injection(&context, &dispatch, &task).await?;
+        return Ok(start_result(StartReceipt {
+            dispatch: &dispatch,
+            task: &task,
+            run: &run,
+            run_created,
+            worktree_id: &worktree.id,
+            handle: &launched.handle,
+            creates_worktree,
+            state: "failed",
+            last_error: Some("the worker terminal exited before the task was injected"),
+        }));
+    }
+
+    Ok(start_result(StartReceipt {
+        dispatch: &dispatch,
+        task: &task,
+        run: &run,
+        run_created,
+        worktree_id: &worktree.id,
+        handle: &launched.handle,
+        creates_worktree,
+        state: "ready",
+        last_error: dispatch.error.as_deref(),
+    }))
+}
+
+/// The agent, model and readiness budget `worker-start` was asked for.
+struct LaunchRequest {
+    agent: AgentKind,
+    model: Option<String>,
+    effort: Option<String>,
+    timeout: Duration,
+}
+
+fn parse_launch(params: &Map<String, Value>) -> Result<LaunchRequest, RpcError> {
+    let agent_name = params::required_str(params, "agent")?;
     let agent = AgentKind::parse(&agent_name).ok_or_else(|| {
         RpcError::new(
             codes::INVALID_ARGUMENT,
             format!("Unknown TUI agent {agent_name:?}; expected claude, codex or opencode"),
         )
     })?;
-    let model = params::optional_str(&params, "model")?;
-    let effort = params::optional_str(&params, "effort")?;
-    let timeout = match params::optional_u64(&params, "timeoutMs")? {
+    let timeout = match params::optional_u64(params, "timeoutMs")? {
         Some(ms) if ms > 0 => {
             Duration::from_millis(ms).clamp(Duration::from_secs(1), MAX_READY_TIMEOUT)
         }
         _ => DEFAULT_READY_TIMEOUT,
     };
+    Ok(LaunchRequest {
+        agent,
+        model: params::optional_str(params, "model")?,
+        effort: params::optional_str(params, "effort")?,
+        timeout,
+    })
+}
 
+/// A worker whose terminal is up and whose Dispatch row exists.
+struct LaunchedWorker {
+    dispatch: DispatchRow,
+    handle: String,
+}
+
+async fn launch_worker(
+    context: &HandlerContext,
+    task: &TaskRow,
+    run: &orca_store::orchestration::RunRow,
+    worktree: &orca_store::worktrees::WorktreeRow,
+    caller: Option<String>,
+    launch: LaunchRequest,
+) -> Result<LaunchedWorker, RpcError> {
     let handle = new_id(crate::ids::terminal_handle())?;
     let pane_key = new_id(crate::ids::pane_key())?;
     let session_id = new_id(crate::ids::agent_session_id())?;
     let token = new_id(crate::ids::hook_token())?;
     let plan = {
-        let launch = LaunchContext {
+        let launch_context = LaunchContext {
             data_dir: &context.data_dir,
             session_id: &session_id,
             token: &token,
@@ -100,34 +176,38 @@ pub async fn start(context: HandlerContext, params: Map<String, Value>) -> Resul
             terminal_handle: &handle,
             worktree_id: &worktree.id,
             port: context.hooks.port(),
-            model: model.as_deref(),
-            effort: effort.as_deref(),
+            model: launch.model.as_deref(),
+            effort: launch.effort.as_deref(),
         };
-        agent_launch::prepare(agent, &launch).map_err(|error| {
+        agent_launch::prepare(launch.agent, &launch_context).map_err(|error| {
             RpcError::new(
                 codes::INTERNAL_ERROR,
-                format!("could not prepare the {} launch: {error}", agent.id()),
+                format!(
+                    "could not prepare the {} launch: {error}",
+                    launch.agent.id()
+                ),
             )
         })?
     };
 
     insert_rows(
-        &context,
-        &worktree.id,
-        &handle,
-        &pane_key,
-        &session_id,
-        &token,
-        agent,
+        context,
+        WorkerRows {
+            worktree_id: &worktree.id,
+            handle: &handle,
+            pane_key: &pane_key,
+            session_id: &session_id,
+            token: &token,
+            agent: launch.agent,
+        },
     )?;
     context.hooks.register(&token, &session_id, &pane_key);
-    let spawned = terminal::spawn_agent_pty(
-        &context, &worktree, &handle, &pane_key, plan.argv, &plan.env,
-    )
-    .await;
+    let spawned =
+        terminal::spawn_agent_pty(context, worktree, &handle, &pane_key, plan.argv, &plan.env)
+            .await;
     if let Err(error) = spawned {
         context.hooks.unregister(&token);
-        if let Ok(store) = open_store(&context) {
+        if let Ok(store) = open_store(context) {
             let _ = terminals::delete(store.connection(), &handle);
             let _ = agents::set_status(
                 store.connection(),
@@ -140,7 +220,7 @@ pub async fn start(context: HandlerContext, params: Map<String, Value>) -> Resul
     }
 
     let dispatch = {
-        let store = open_store(&context)?;
+        let store = open_store(context)?;
         let connection = store.connection();
         let now = time::now_millis();
         let dispatch = DispatchRow {
@@ -149,9 +229,9 @@ pub async fn start(context: HandlerContext, params: Map<String, Value>) -> Resul
             task_id: task.id.clone(),
             status: "starting".to_owned(),
             assignee_handle: Some(handle.clone()),
-            creator_handle: caller.clone(),
+            creator_handle: caller,
             worktree_id: Some(worktree.id.clone()),
-            agent: Some(agent.id().to_owned()),
+            agent: Some(launch.agent.id().to_owned()),
             terminal_handle: Some(handle.clone()),
             agent_session_id: Some(session_id.clone()),
             keep_open: false,
@@ -173,66 +253,29 @@ pub async fn start(context: HandlerContext, params: Map<String, Value>) -> Resul
         .map_err(store_error)?;
         dispatch
     };
+    Ok(LaunchedWorker { dispatch, handle })
+}
 
-    let ready = terminal::wait_idle(&context, &handle, timeout).await?;
-    let mut dispatch = {
-        let store = open_store(&context)?;
-        orchestration::find_dispatch(store.connection(), &dispatch.id)
-            .map_err(store_error)?
-            .unwrap_or(dispatch)
-    };
-    if !ready {
-        dispatch.error = Some(format!(
-            "the agent did not report readiness within {} ms",
-            timeout.as_millis()
-        ));
-    }
-
-    let text = build_preamble(&task, &dispatch);
-    let wrote = terminal::send_agent_prompt(&context, &handle, &text).await?;
-    if !wrote {
-        let store = open_store(&context)?;
-        orchestration::set_dispatch_status(
-            store.connection(),
-            &dispatch.id,
-            "failed",
-            None,
-            Some("the worker terminal exited before the task was injected"),
-            time::now_millis(),
-        )
-        .map_err(store_error)?;
-        orchestration::set_task_status(
-            store.connection(),
-            &task.id,
-            "ready",
-            None,
-            time::now_millis(),
-        )
-        .map_err(store_error)?;
-        return Ok(start_result(
-            &dispatch,
-            &task,
-            &run,
-            run_created,
-            &worktree.id,
-            &handle,
-            creates_worktree,
-            "failed",
-            Some("the worker terminal exited before the task was injected"),
-        ));
-    }
-
-    Ok(start_result(
-        &dispatch,
-        &task,
-        &run,
-        run_created,
-        &worktree.id,
-        &handle,
-        creates_worktree,
-        "ready",
-        dispatch.error.as_deref(),
-    ))
+/// The terminal died before the task was typed into it: settle the Dispatch
+/// and hand the Task back, stock's failed-injection path.
+async fn fail_injection(
+    context: &HandlerContext,
+    dispatch: &DispatchRow,
+    task: &TaskRow,
+) -> Result<(), RpcError> {
+    let store = open_store(context)?;
+    let connection = store.connection();
+    let now = time::now_millis();
+    orchestration::set_dispatch_status(
+        connection,
+        &dispatch.id,
+        "failed",
+        None,
+        Some("the worker terminal exited before the task was injected"),
+        now,
+    )
+    .map_err(store_error)?;
+    orchestration::set_task_status(connection, &task.id, "ready", None, now).map_err(store_error)
 }
 
 async fn resolve_task(
@@ -374,26 +417,27 @@ async fn create_worktree(
         .ok_or_else(|| RpcError::new(codes::INTERNAL_ERROR, "the new worktree row disappeared"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_rows(
-    context: &HandlerContext,
-    worktree_id: &str,
-    handle: &str,
-    pane_key: &str,
-    session_id: &str,
-    token: &str,
+/// The rows a freshly launched worker needs before its PTY starts.
+struct WorkerRows<'a> {
+    worktree_id: &'a str,
+    handle: &'a str,
+    pane_key: &'a str,
+    session_id: &'a str,
+    token: &'a str,
     agent: AgentKind,
-) -> Result<(), RpcError> {
+}
+
+fn insert_rows(context: &HandlerContext, rows: WorkerRows<'_>) -> Result<(), RpcError> {
     let store = open_store(context)?;
     let connection = store.connection();
     let now = time::now_millis();
     terminals::insert(
         connection,
         &NewTerminal {
-            handle,
-            worktree_id: Some(worktree_id),
-            pane_key,
-            title: Some(agent.id()),
+            handle: rows.handle,
+            worktree_id: Some(rows.worktree_id),
+            pane_key: rows.pane_key,
+            title: Some(rows.agent.id()),
             created_at: now,
         },
     )
@@ -401,13 +445,13 @@ fn insert_rows(
     agents::insert(
         connection,
         &NewAgentSession {
-            id: session_id,
-            terminal_handle: handle,
-            worktree_id,
-            agent: agent.id(),
+            id: rows.session_id,
+            terminal_handle: rows.handle,
+            worktree_id: rows.worktree_id,
+            agent: rows.agent.id(),
             name: None,
             status: "starting",
-            launch_token: token,
+            launch_token: rows.token,
             operation_id: None,
             created_at: now,
         },
@@ -416,18 +460,31 @@ fn insert_rows(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn start_result(
-    dispatch: &DispatchRow,
-    task: &TaskRow,
-    run: &orca_store::orchestration::RunRow,
+/// Everything a start receipt names.
+struct StartReceipt<'a> {
+    dispatch: &'a DispatchRow,
+    task: &'a TaskRow,
+    run: &'a orca_store::orchestration::RunRow,
     run_created: bool,
-    worktree_id: &str,
-    handle: &str,
+    worktree_id: &'a str,
+    handle: &'a str,
     creates_worktree: bool,
-    state: &str,
-    last_error: Option<&str>,
-) -> Value {
+    state: &'a str,
+    last_error: Option<&'a str>,
+}
+
+fn start_result(receipt: StartReceipt<'_>) -> Value {
+    let StartReceipt {
+        dispatch,
+        task,
+        run,
+        run_created,
+        worktree_id,
+        handle,
+        creates_worktree,
+        state,
+        last_error,
+    } = receipt;
     json!({
         "dispatchId": dispatch.id,
         "taskId": task.id,
@@ -578,9 +635,20 @@ pub async fn read(context: HandlerContext, params: Map<String, Value>) -> Result
 // stop / retain / release / abandon
 // ---------------------------------------------------------------------------
 
+/// The daemon says the PTY id it was given does not exist.
+fn pty_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<orca_ptyd::client::RpcError>()
+        .is_some_and(|rpc| rpc.code == "not_found")
+}
+
 pub async fn stop(context: HandlerContext, params: Map<String, Value>) -> Result<Value, RpcError> {
     let id = params::required_str(&params, "dispatch")?;
     let dispatch = find_dispatch(&context, &id)?;
+    // Stock refuses to stop a terminal the user kept open from its tab
+    // (`terminal_kept_open`). That is the tab-level Keep open, which marks the
+    // resource `user_kept`; `worker-retain` and `worker-start --keep-open` mark
+    // it `user_requested` and stay stoppable, and this runtime has no tab UI.
     let Some(handle) = dispatch.terminal_handle.as_deref() else {
         return Ok(stop_result(&dispatch, "already_finished", "none", None));
     };
@@ -602,37 +670,79 @@ pub async fn stop(context: HandlerContext, params: Map<String, Value>) -> Result
             Some("the dispatch's terminal identity no longer matches"),
         ));
     }
+    let Some(pty_id) = row.pty_id.as_deref() else {
+        // No PTY to inspect: only an already-exited row proves the process is
+        // gone. Anything else is an unverified stop, not a settlement.
+        if row.status == "exited" {
+            return Ok(stop_result(&dispatch, "already_finished", "none", None));
+        }
+        return Ok(stop_result(
+            &dispatch,
+            "stop_unknown",
+            "none",
+            Some("the terminal has no PTY to verify against"),
+        ));
+    };
     let daemon = terminal::connect(&context).await?;
-    let killed = match row.pty_id.as_deref() {
-        Some(pty_id) => match daemon.snapshot(pty_id).await {
-            Ok(snapshot) if !snapshot.exited => {
-                daemon.kill(pty_id).await.map_err(|error| {
-                    RpcError::new(
-                        codes::INTERNAL_ERROR,
-                        format!("could not stop the worker: {error}"),
-                    )
-                })?;
-                true
-            }
-            Ok(_) => false,
-            Err(error) if error.to_string().contains("missing") => false,
+    let mut killed = false;
+    match daemon.snapshot(pty_id).await {
+        Ok(snapshot) if !snapshot.exited => match daemon.kill(pty_id).await {
+            Ok(()) => killed = true,
+            Err(error) if pty_missing(&error) => {}
             Err(error) => {
-                return Ok(stop_result(
-                    &dispatch,
-                    "stop_unknown",
-                    "none",
-                    Some(&format!("could not inspect the worker PTY: {error}")),
+                return Err(RpcError::new(
+                    codes::INTERNAL_ERROR,
+                    format!("could not stop the worker: {error}"),
                 ))
             }
         },
-        None => false,
-    };
+        Ok(_) => {}
+        Err(error) if pty_missing(&error) => {}
+        Err(error) => {
+            return Ok(stop_result(
+                &dispatch,
+                "stop_unknown",
+                "none",
+                Some(&format!("could not inspect the worker PTY: {error}")),
+            ))
+        }
+    }
+    // Reaping drops the PTY record; a snapshot afterwards must say missing or
+    // exited. If it still looks alive, the kill did not take and the Dispatch
+    // must not be declared stopped.
+    if let Err(error) = daemon.reap(pty_id).await {
+        if !pty_missing(&error) {
+            return Ok(stop_result(
+                &dispatch,
+                "stop_unknown",
+                "none",
+                Some(&format!("could not verify the worker exited: {error}")),
+            ));
+        }
+    }
+    match daemon.snapshot(pty_id).await {
+        Ok(snapshot) if !snapshot.exited => {
+            return Ok(stop_result(
+                &dispatch,
+                "stop_unknown",
+                "none",
+                Some("the worker process is still running"),
+            ))
+        }
+        Ok(_) => {}
+        Err(error) if pty_missing(&error) => {}
+        Err(error) => {
+            return Ok(stop_result(
+                &dispatch,
+                "stop_unknown",
+                "none",
+                Some(&format!("could not verify the worker exited: {error}")),
+            ))
+        }
+    }
     {
         let store = open_store(&context)?;
         let now = time::now_millis();
-        if let Some(pty_id) = row.pty_id.as_deref() {
-            let _ = daemon.reap(pty_id).await;
-        }
         terminals::set_exit(store.connection(), handle, "exited", None, None, now)
             .map_err(store_error)?;
         orchestration::set_dispatch_status(
@@ -677,13 +787,46 @@ pub async fn retain(
     params: Map<String, Value>,
 ) -> Result<Value, RpcError> {
     let id = params::required_str(&params, "dispatch")?;
-    let dispatch = find_dispatch(&context, &id)?;
+    let dispatch = {
+        let store = open_store(&context)?;
+        orchestration::find_dispatch(store.connection(), &id)
+            .map_err(store_error)?
+            .ok_or_else(|| {
+                RpcError::new(
+                    "dispatch_not_found",
+                    format!("Dispatch {id} was not found."),
+                )
+            })?
+    };
+    if dispatch.status == "released" {
+        return Ok(json!({
+            "dispatchId": dispatch.id,
+            "state": "already_released",
+            "processAction": "none",
+            "archive": Value::Null,
+            "lastError": Value::Null,
+        }));
+    }
+    if !matches!(
+        dispatch.status.as_str(),
+        "completed" | "failed" | "stopped" | "abandoned"
+    ) && dispatch.terminal_handle.is_none()
+    {
+        return Err(RpcError::new(
+            "dispatch_inactive",
+            format!(
+                "Dispatch {id} is {}; only a settled dispatch can retain.",
+                dispatch.status
+            ),
+        ));
+    }
     if dispatch.terminal_handle.is_none() {
         return Ok(json!({
             "dispatchId": dispatch.id,
-            "state": "released",
+            "state": "retained",
             "reason": "no_owned_resource",
             "processAction": "none",
+            "archive": Value::Null,
             "lastError": Value::Null,
         }));
     }
@@ -700,8 +843,9 @@ pub async fn retain(
     Ok(json!({
         "dispatchId": dispatch.id,
         "state": "retained",
-        "reason": Value::Null,
+        "reason": "user_requested",
         "processAction": "none",
+        "archive": Value::Null,
         "lastError": Value::Null,
     }))
 }
@@ -711,10 +855,53 @@ pub async fn release(
     params: Map<String, Value>,
 ) -> Result<Value, RpcError> {
     let id = params::required_str(&params, "dispatch")?;
-    let dispatch = find_dispatch(&context, &id)?;
-    let Some(handle) = dispatch.terminal_handle.clone() else {
-        return Ok(release_result(&dispatch, "already_finished", "none"));
+    let dispatch = {
+        let store = open_store(&context)?;
+        orchestration::find_dispatch(store.connection(), &id)
+            .map_err(store_error)?
+            .ok_or_else(|| {
+                RpcError::new(
+                    "dispatch_not_found",
+                    format!("Dispatch {id} was not found."),
+                )
+            })?
     };
+    if dispatch.status == "released" {
+        return Ok(release_result(&dispatch, "already_released", "none", None));
+    }
+    // Release is post-completion cleanup. A live worker is stopped with
+    // worker-stop; closing it here would kill work that is still running.
+    if !matches!(
+        dispatch.status.as_str(),
+        "completed" | "failed" | "stopped" | "abandoned"
+    ) {
+        return Err(RpcError::new(
+            "dispatch_inactive",
+            format!(
+                "Dispatch {id} is {}; only a settled worker can release. \
+                 Use worker-stop to cancel an active worker.",
+                dispatch.status
+            ),
+        ));
+    }
+    let Some(handle) = dispatch.terminal_handle.clone() else {
+        return Ok(release_result(
+            &dispatch,
+            "retained",
+            "none",
+            Some("no_owned_resource"),
+        ));
+    };
+    // A stopped or abandoned worker's terminal identity is not proven: the
+    // process may have been killed without the runtime seeing it go.
+    if matches!(dispatch.status.as_str(), "stopped" | "abandoned") {
+        return Ok(release_result(
+            &dispatch,
+            "retained",
+            "none",
+            Some("identity_unproven"),
+        ));
+    }
     // Only close a terminal when this Dispatch is its last claimant.
     let shared = {
         let store = open_store(&context)?;
@@ -739,8 +926,16 @@ pub async fn release(
             time::now_millis(),
         )
         .map_err(store_error)?;
-        return Ok(release_result(&dispatch, "released", "none"));
+        return Ok(release_result(&dispatch, "released", "none", None));
     }
+    // An exited terminal has nothing left to close, and stock reports that as
+    // a different action than closing a live agent.
+    let exited = {
+        let store = open_store(&context)?;
+        orca_store::terminals::find(store.connection(), &handle)
+            .map_err(store_error)?
+            .is_none_or(|terminal| terminal.status == "exited")
+    };
     let closed = terminal::close_handle(&context, &handle).await?;
     {
         let store = open_store(&context)?;
@@ -754,19 +949,28 @@ pub async fn release(
         )
         .map_err(store_error)?;
     }
-    Ok(release_result(
-        &dispatch,
-        "released",
-        if closed { "closed" } else { "none" },
-    ))
+    let process_action = if exited {
+        "closed_exited_terminal"
+    } else if closed {
+        "closed_agent_terminal"
+    } else {
+        "none"
+    };
+    Ok(release_result(&dispatch, "released", process_action, None))
 }
 
-fn release_result(dispatch: &DispatchRow, state: &str, process_action: &str) -> Value {
+fn release_result(
+    dispatch: &DispatchRow,
+    state: &str,
+    process_action: &str,
+    reason: Option<&str>,
+) -> Value {
     json!({
         "dispatchId": dispatch.id,
         "state": state,
-        "reason": Value::Null,
+        "reason": reason,
         "processAction": process_action,
+        "archive": Value::Null,
         "lastError": Value::Null,
         "helpers": [],
     })

@@ -1,13 +1,11 @@
 //! Background escalation for workers that stop without reporting.
 //!
-//! Stock Orca notices a worker whose process ended (or went idle) without a
-//! `worker_done`, fails the Dispatch, returns the Task to `ready`, and tells
-//! the coordinator. The monitor does the same by reading the PTY daemon; it
-//! never kills anything and never invents a worker report.
-//!
-//! The idle path needs a grace window so an agent that pauses to think is not
-//! mistaken for one that gave up: an agent must be idle, with no `worker_done`
-//! and no escalation, for [`IDLE_GRACE_MS`] before it is escalated.
+//! Stock Orca distinguishes three cases for a worker that is not talking:
+//! finished (the process ended), needs-input (an unanswered question) and
+//! background-wait (an idle agent that is still alive). Only a proven process
+//! exit fails the Dispatch; an idle agent is mailed about and left running, its
+//! Dispatch open and its Task still dispatched. The monitor never kills
+//! anything and never invents a worker report.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +19,7 @@ use serde_json::json;
 
 use super::hub::Hub;
 use super::store_error;
+use super::wake;
 
 fn open_store(data_dir: &std::path::Path) -> Result<Store, orca_proto::RpcError> {
     Store::open_in(data_dir).map_err(|error| {
@@ -32,8 +31,9 @@ fn open_store(data_dir: &std::path::Path) -> Result<Store, orca_proto::RpcError>
 }
 
 const TICK: Duration = Duration::from_secs(1);
-/// How long an idle agent may sit without reporting before escalation.
-const IDLE_GRACE_MS: i64 = 30_000;
+/// How long an agent may sit at rest before the coordinator is told, stock's
+/// 1.5s `VSe` debounce after a turn ends.
+const IDLE_GRACE_MS: i64 = 1_500;
 
 /// Start the monitor. It lives as long as the runtime process.
 pub fn spawn(data_dir: PathBuf, hub: Arc<Hub>) {
@@ -45,14 +45,32 @@ pub fn spawn(data_dir: PathBuf, hub: Arc<Hub>) {
     });
 }
 
-async fn tick(data_dir: &std::path::Path, hub: &Hub) -> Result<(), orca_proto::RpcError> {
-    let active = {
-        let store = open_store(data_dir)?;
-        orchestration::active_dispatches(store.connection()).map_err(store_error)?
-    };
-    if active.is_empty() {
-        return Ok(());
+/// Why a worker stopped talking, in stock's terms.
+#[derive(Clone, Copy)]
+enum StopReason {
+    /// The agent ended its turn and is still running.
+    Finished,
+    /// The process is proven gone.
+    Exited,
+}
+
+impl StopReason {
+    fn key(self) -> &'static str {
+        match self {
+            StopReason::Finished => "finished",
+            StopReason::Exited => "exited",
+        }
     }
+
+    fn subject(self) -> &'static str {
+        match self {
+            StopReason::Finished => "Worker stopped without reporting",
+            StopReason::Exited => "Worker exited without reporting",
+        }
+    }
+}
+
+async fn tick(data_dir: &std::path::Path, hub: &Hub) -> Result<(), orca_proto::RpcError> {
     let Ok(daemon) = Client::connect(data_dir).await else {
         // No daemon means no PTY to inspect; hooks still settle workers.
         return Ok(());
@@ -61,71 +79,137 @@ async fn tick(data_dir: &std::path::Path, hub: &Hub) -> Result<(), orca_proto::R
         Ok(ptys) => ptys,
         Err(_) => return Ok(()),
     };
-    for dispatch in active {
+
+    // One connection for the whole tick: the old code opened a fresh SQLite
+    // handle per Dispatch, every second.
+    let mut wakes = Vec::new();
+    {
         let store = open_store(data_dir)?;
         let connection = store.connection();
-        let terminal = match dispatch.terminal_handle.as_deref() {
-            Some(handle) => orca_store::terminals::find(connection, handle).map_err(store_error)?,
-            None => None,
-        };
-        let mut reason = None;
-        if let Some(terminal) = terminal.as_ref() {
-            if let Some(pty_id) = terminal.pty_id.as_deref() {
-                match ptys.iter().find(|pty| pty.pty_id == pty_id) {
-                    Some(pty) if pty.exited => {
-                        reason = Some("the worker exited without sending worker_done");
-                    }
-                    Some(_) => {}
-                    None if terminal.status == "running" => {
-                        reason = Some("the worker PTY disappeared without sending worker_done");
-                    }
-                    None => {}
+        let active = orchestration::active_dispatches(connection).map_err(store_error)?;
+        for dispatch in active {
+            // A hook may have settled it since the list was read.
+            let Some(dispatch) =
+                orchestration::find_dispatch(connection, &dispatch.id).map_err(store_error)?
+            else {
+                continue;
+            };
+            if !is_active(&dispatch.status) {
+                continue;
+            }
+            let Some(reason) = inspect(connection, &dispatch, &ptys)? else {
+                continue;
+            };
+            if let Some(recipient) = act(connection, &dispatch, reason)? {
+                if let Some(wake) = wake_target(hub, connection, &recipient) {
+                    wakes.push(wake);
                 }
             }
         }
-        if reason.is_none() {
-            if let Some(handle) = dispatch.terminal_handle.as_deref() {
-                if let Some(agent) =
-                    orca_store::agents::find_by_terminal(connection, handle).map_err(store_error)?
-                {
-                    let idle = matches!(agent.status.as_str(), "idle" | "done" | "exited");
-                    let settled =
-                        orchestration::has_message_of_type(connection, &dispatch.id, "worker_done")
-                            .map_err(store_error)?;
-                    let already =
-                        orchestration::has_message_of_type(connection, &dispatch.id, "escalation")
-                            .map_err(store_error)?;
-                    let aged =
-                        crate::time::now_millis().saturating_sub(agent.updated_at) >= IDLE_GRACE_MS;
-                    if idle && !settled && !already && aged {
-                        reason = Some("the worker went idle without sending worker_done");
-                    }
-                }
-            }
-        }
-        let Some(reason) = reason else { continue };
-        let provenance = if reason.contains("idle") {
-            "worker_idle"
-        } else {
-            "worker_exit"
-        };
-        if let Some(recipient) = escalate(connection, &dispatch, reason, provenance)? {
-            hub.notify_new_mail();
-            if let Some((pty_id, line)) = wake_target(hub, connection, &recipient) {
-                let _ = daemon.write(&pty_id, line.as_bytes()).await;
-            }
-        }
+    }
+
+    for (pty_id, line) in wakes {
+        let payload = wake::agent_prompt_payload(&line);
+        let _ = daemon.write(&pty_id, &payload).await;
     }
     Ok(())
 }
 
-/// Fail the Dispatch, return the Task to `ready`, and mail the coordinator.
-/// Returns the recipient to wake, if any.
-fn escalate(
+fn is_active(status: &str) -> bool {
+    matches!(status, "starting" | "running" | "dispatched")
+}
+
+/// Inspect one Dispatch without writing anything.
+fn inspect(
     connection: &Connection,
     dispatch: &DispatchRow,
-    reason: &str,
-    provenance: &str,
+    ptys: &[orca_ptyd::PtyInfo],
+) -> Result<Option<StopReason>, orca_proto::RpcError> {
+    // A proven exit is the only case that settles the Dispatch.
+    if let Some(terminal) = dispatch
+        .terminal_handle
+        .as_deref()
+        .map(|handle| orca_store::terminals::find(connection, handle))
+        .transpose()
+        .map_err(store_error)?
+        .flatten()
+    {
+        if let Some(pty_id) = terminal.pty_id.as_deref() {
+            match ptys.iter().find(|pty| pty.pty_id == pty_id) {
+                Some(pty) if pty.exited => return Ok(Some(StopReason::Exited)),
+                Some(_) => {}
+                None if terminal.status == "running" => return Ok(Some(StopReason::Exited)),
+                None => {}
+            }
+        }
+    }
+
+    let Some(handle) = dispatch.terminal_handle.as_deref() else {
+        return Ok(None);
+    };
+    let Some(agent) =
+        orca_store::agents::find_by_terminal(connection, handle).map_err(store_error)?
+    else {
+        return Ok(None);
+    };
+    if !matches!(agent.status.as_str(), "idle" | "done") {
+        return Ok(None);
+    }
+    // Stock waits about 1.5s after a turn ends before it reports a finish, so
+    // an agent that is only briefly quiet is not mailed about.
+    if crate::time::now_millis().saturating_sub(agent.updated_at) < IDLE_GRACE_MS {
+        return Ok(None);
+    }
+    let settled = orchestration::has_message_of_type(connection, &dispatch.id, "worker_done")
+        .map_err(store_error)?;
+    let already = orchestration::has_message_of_type(connection, &dispatch.id, "escalation")
+        .map_err(store_error)?;
+    // An agent waiting on its own unanswered question is not abandoned.
+    let waiting = orchestration::has_pending_question(connection, handle).map_err(store_error)?;
+    if settled || already || waiting {
+        return Ok(None);
+    }
+    Ok(Some(StopReason::Finished))
+}
+
+/// The mail stock's `cys` writes for a stop reason.
+fn escalation_body(dispatch: &DispatchRow, reason: StopReason) -> String {
+    let handle = dispatch
+        .terminal_handle
+        .as_deref()
+        .or(dispatch.assignee_handle.as_deref())
+        .unwrap_or("<unknown>");
+    let headline = match reason {
+        StopReason::Finished => format!(
+            "Worker {handle} ended its turn without sending worker_done for task {}.",
+            dispatch.task_id
+        ),
+        StopReason::Exited => format!(
+            "Worker {handle} exited (process ended) without sending worker_done for task {}.",
+            dispatch.task_id
+        ),
+    };
+    let mut lines = vec![headline];
+    if matches!(reason, StopReason::Finished) {
+        lines.push(
+            "If it is idle on purpose, leave it: its later idle turns are not reported until \
+             you write to it."
+                .to_owned(),
+        );
+    }
+    lines.push(format!(
+        "Full output: orchestration worker-read --dispatch {}",
+        dispatch.id
+    ));
+    lines.join("\n")
+}
+
+/// Apply a stop reason. A proven exit settles the Dispatch and frees the Task;
+/// an idle agent is only mailed about. Returns the recipient to wake.
+fn act(
+    connection: &Connection,
+    dispatch: &DispatchRow,
+    reason: StopReason,
 ) -> Result<Option<String>, orca_proto::RpcError> {
     let already = orchestration::has_message_of_type(connection, &dispatch.id, "escalation")
         .map_err(store_error)?;
@@ -133,18 +217,29 @@ fn escalate(
         return Ok(None);
     }
     let now = crate::time::now_millis();
-    orchestration::set_dispatch_status(connection, &dispatch.id, "failed", None, Some(reason), now)
+    let body = escalation_body(dispatch, reason);
+    if matches!(reason, StopReason::Exited) {
+        orchestration::set_dispatch_status(
+            connection,
+            &dispatch.id,
+            "failed",
+            None,
+            Some(&body),
+            now,
+        )
         .map_err(store_error)?;
-    let result = json!({
-        "provenance": provenance,
-        "outcome": "failed",
-        "dispatchId": dispatch.id,
-        "taskId": dispatch.task_id,
-        "reason": reason,
-    })
-    .to_string();
-    orchestration::set_task_status(connection, &dispatch.task_id, "ready", Some(&result), now)
-        .map_err(store_error)?;
+        let result = json!({
+            "provenance": "worker_exit",
+            "outcome": "failed",
+            "dispatchId": dispatch.id,
+            "taskId": dispatch.task_id,
+            "reason": reason.key(),
+        })
+        .to_string();
+        orchestration::set_task_status(connection, &dispatch.task_id, "ready", Some(&result), now)
+            .map_err(store_error)?;
+    }
+
     let recipient = dispatch.creator_handle.clone().or_else(|| {
         orchestration::find_run(connection, &dispatch.run_id)
             .ok()
@@ -152,8 +247,10 @@ fn escalate(
             .and_then(|run| run.bound_handle)
     });
     let payload = json!({
-        "dispatchId": dispatch.id,
         "taskId": dispatch.task_id,
+        "dispatchId": dispatch.id,
+        "handle": dispatch.terminal_handle,
+        "stopReason": reason.key(),
     })
     .to_string();
     orchestration::insert_message(
@@ -161,18 +258,16 @@ fn escalate(
         &orca_store::orchestration::MessageRow {
             id: crate::handlers::new_id(crate::ids::message_id())?,
             run_id: Some(dispatch.run_id.clone()),
-            from_handle: "orca".to_owned(),
+            // Stock sends the stop report from the worker it is about.
+            from_handle: dispatch
+                .terminal_handle
+                .clone()
+                .or_else(|| dispatch.assignee_handle.clone())
+                .unwrap_or_else(|| "orca".to_owned()),
             to_handle: recipient.clone(),
             kind: "escalation".to_owned(),
-            subject: Some(
-                if provenance == "worker_idle" {
-                    "Worker idle without reporting"
-                } else {
-                    "Worker exited without reporting"
-                }
-                .to_owned(),
-            ),
-            body: Some(reason.to_owned()),
+            subject: Some(reason.subject().to_owned()),
+            body: Some(body),
             payload: Some(payload),
             priority: "high".to_owned(),
             thread_id: None,
@@ -184,10 +279,10 @@ fn escalate(
     Ok(recipient)
 }
 
-/// The one-line wake stock Orca writes, debounced per terminal.
+/// The PTY and line stock Orca writes, debounced per terminal.
 ///
-/// Returns the PTY and payload so the caller can await the write without
-/// holding the SQLite connection across a yield point.
+/// Only an agent terminal is woken: the line contains a backtick command, so
+/// typing it into a plain shell would execute it.
 fn wake_target(hub: &Hub, connection: &Connection, recipient: &str) -> Option<(String, String)> {
     // A worker terminal must not be woken mid-task; only a coordinator is.
     if orchestration::dispatch_for_terminal(connection, recipient)
@@ -197,6 +292,10 @@ fn wake_target(hub: &Hub, connection: &Connection, recipient: &str) -> Option<(S
     {
         return None;
     }
+    match orca_store::agents::find_by_terminal(connection, recipient) {
+        Ok(Some(agent)) if agent.status != "exited" => {}
+        _ => return None,
+    }
     if !hub.claim_wake(recipient) {
         return None;
     }
@@ -204,8 +303,6 @@ fn wake_target(hub: &Hub, connection: &Connection, recipient: &str) -> Option<(S
         .ok()
         .flatten()?;
     let pty_id = terminal.pty_id?;
-    let line = format!(
-        "\nYou have 1 orchestration message. Run `orca orchestration check --terminal {recipient}`\n"
-    );
+    let line = wake::wake_line(1, None, Some(recipient), &[]);
     Some((pty_id, line))
 }
