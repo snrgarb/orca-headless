@@ -23,6 +23,8 @@ pub const AUTH_BLOCK_BASE: Duration = Duration::from_secs(60);
 pub const AUTH_BLOCK_MAX: Duration = Duration::from_secs(15 * 60);
 /// Sources tracked at once. Past this the oldest entry is evicted.
 pub const MAX_TRACKED_SOURCES: usize = 1024;
+/// How often a rate-limited warn may be emitted per event class.
+const LOG_PERIOD: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct SourceState {
@@ -97,6 +99,9 @@ pub struct AuthFailureLimiter {
     block_base: Duration,
     block_max: Duration,
     max_sources: usize,
+    /// One line per period when the table saturates, so a flood of distinct
+    /// sources is visible without logging every refusal.
+    saturation_log: LogGate,
 }
 
 impl Default for AuthFailureLimiter {
@@ -130,6 +135,7 @@ impl AuthFailureLimiter {
             block_base,
             block_max,
             max_sources: max_sources.max(1),
+            saturation_log: LogGate::new(LOG_PERIOD),
         }
     }
 
@@ -189,6 +195,16 @@ impl AuthFailureLimiter {
             // `saturated_until` now refuses this source (and every other
             // untracked one) for a short backoff, so the flood cannot buy an
             // attacker a fresh budget by evicting its own block.
+            let tracked = inner.sources.len();
+            drop(inner);
+            let (should_log, suppressed) = self.saturation_log.check(now);
+            if should_log {
+                tracing::warn!(
+                    tracked,
+                    suppressed,
+                    "failed-authentication limiter is saturated with blocked sources; refusing untracked sources until the backoff elapses"
+                );
+            }
             return;
         }
         let Some(state) = inner.sources.get_mut(&source) else {
@@ -345,12 +361,11 @@ pub struct WebSocketLogs {
 
 impl Default for WebSocketLogs {
     fn default() -> Self {
-        let period = Duration::from_secs(30);
         Self {
-            refused_source: LogGate::new(period),
-            over_cap: LogGate::new(period),
-            auth_failure: LogGate::new(period),
-            bad_frame: LogGate::new(period),
+            refused_source: LogGate::new(LOG_PERIOD),
+            over_cap: LogGate::new(LOG_PERIOD),
+            auth_failure: LogGate::new(LOG_PERIOD),
+            bad_frame: LogGate::new(LOG_PERIOD),
         }
     }
 }

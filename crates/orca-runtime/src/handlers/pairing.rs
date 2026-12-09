@@ -221,12 +221,27 @@ async fn exchange_ticket(
     }
 }
 
-/// Keep a display name safe to print: drop control characters and cap length.
+/// Keep a display name safe to print: drop characters that could reorder or
+/// hide it on a terminal, and cap its length.
+///
+/// Besides control characters this strips the Unicode formatting characters a
+/// terminal honours: bidi embeddings/overrides/isolates (U+202A–U+202E,
+/// U+2066–U+2069), zero-width and direction marks (U+200B–U+200F), line and
+/// paragraph separators (U+2028/U+2029) and the BOM (U+FEFF).
 fn sanitize_device_name(name: &str) -> String {
     name.chars()
-        .filter(|character| !character.is_control())
+        .filter(|character| !is_unsafe_display_char(*character))
         .take(MAX_DEVICE_NAME_CHARS)
         .collect()
+}
+
+/// Whether `character` could break a one-line terminal rendering of a name.
+fn is_unsafe_display_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
 }
 
 async fn register_device_key(
@@ -578,7 +593,7 @@ mod tests {
                 "pairing.exchangeTicket",
                 Some(json!({
                     "deviceToken": "lasting-token-name-test-0123456789",
-                    "name": "evil\u{1b}[31mred\nname\u{7f}",
+                    "name": "evil\u{1b}[31mred\nname\u{7f}\u{202e}\u{2028}",
                 })),
             )
             .expect("registered")
@@ -589,6 +604,12 @@ mod tests {
         assert!(
             !name.chars().any(char::is_control),
             "control characters must be stripped: {name:?}"
+        );
+        assert!(
+            !name
+                .chars()
+                .any(|character| matches!(character, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')),
+            "bidi and separator characters must be stripped: {name:?}"
         );
         assert_eq!(name, "evil[31mredname");
 

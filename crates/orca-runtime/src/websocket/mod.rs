@@ -671,9 +671,15 @@ async fn request_loop(
         shared.reauth_interval,
     );
     reauth.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // The idle clock starts when the session goes quiet and is reset by every
+    // frame the peer sends — the same thing OR-08b's per-read timeout measured.
+    // It is an absolute deadline rather than a fresh `receive_message` timeout,
+    // so the re-authentication ticks do not restart it.
+    let mut last_activity = Instant::now();
     loop {
         // An authenticated session that goes quiet is closed after the idle
         // timeout instead of pinning a connection permit forever.
+        let idle_deadline = last_activity + shared.idle_timeout;
         let message = tokio::select! {
             biased;
             _ = reauth.tick() => {
@@ -682,11 +688,16 @@ async fn request_loop(
                 }
                 continue;
             }
-            received = receive_message(socket, shared.idle_timeout) => received?,
+            received = socket.next() => match received {
+                Some(Ok(message)) => message,
+                Some(Err(error)) => return Err(io::Error::other(error)),
+                None => return Ok(()),
+            },
+            () = tokio::time::sleep_until(idle_deadline) => return Ok(()),
         };
-        let Some(message) = message else {
-            return Ok(());
-        };
+        // Only a frame from the peer counts as activity, exactly as before: a
+        // Ping/Pong or a control frame that arrived is still a live peer.
+        last_activity = Instant::now();
         let payload = match message {
             Message::Text(text) => {
                 let Some(bytes) = decode_canonical_base64(&text) else {
@@ -863,6 +874,14 @@ async fn dispatch(
             let interval = shared.server.keepalive_interval;
             let mut ticker = interval_at(Instant::now() + interval, interval);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // Re-check the credential while the handler runs, so a revoke or a
+            // ticket rotation cancels a long call instead of waiting for it to
+            // return and answer its queue of requests.
+            let mut reauth = interval_at(
+                Instant::now() + shared.reauth_interval,
+                shared.reauth_interval,
+            );
+            reauth.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     joined = &mut task => {
@@ -905,6 +924,14 @@ async fn dispatch(
                             shared.write_timeout,
                         )
                         .await?;
+                    }
+                    _ = reauth.tick() => {
+                        if !revalidate_session(shared, keys, session).await {
+                            // Cancel the in-flight handler: its result must not
+                            // be sent on a session whose credential is gone.
+                            task.abort();
+                            return close_credential_expired(socket, shared.write_timeout).await;
+                        }
                     }
                 }
             }

@@ -205,13 +205,25 @@ async fn devices(command: DevicesCommand) -> Result<()> {
 fn escaped_name(name: &str) -> String {
     let mut escaped = String::with_capacity(name.len());
     for character in name.chars() {
-        if character.is_control() {
+        if is_unsafe_display_char(character) {
             escaped.push_str(&format!("\\u{{{:x}}}", character as u32));
         } else {
             escaped.push(character);
         }
     }
     escaped
+}
+
+/// Whether `character` could break a one-line terminal rendering of a name.
+///
+/// Mirrors the runtime's store-time filter: control characters plus the bidi
+/// overrides/isolates, zero-width marks, line/paragraph separators and the BOM.
+fn is_unsafe_display_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
 }
 
 fn number(value: Option<&serde_json::Value>) -> String {
@@ -330,5 +342,10 @@ mod tests {
             "evil\\u{1b}[31mred\\u{a}"
         );
         assert!(!escaped_name("a\u{7f}b").contains('\u{7f}'));
+        // Bidi overrides and separators must not reach the terminal raw either.
+        assert_eq!(
+            escaped_name("a\u{202e}b\u{2028}c\u{feff}"),
+            "a\\u{202e}b\\u{2028}c\\u{feff}"
+        );
     }
 }

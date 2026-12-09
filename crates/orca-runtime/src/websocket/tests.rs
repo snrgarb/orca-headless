@@ -175,6 +175,85 @@ fn shared_with_write_timeout(auth: Arc<dyn DeviceAuth>, write_timeout: Duration)
     })
 }
 
+/// Shared state with both a short idle timeout and a short re-validation
+/// interval, so a test can prove the two timers are independent.
+fn shared_with_idle_and_reauth(
+    auth: Arc<dyn DeviceAuth>,
+    idle_timeout: Duration,
+    reauth_interval: Duration,
+) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: registry(),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout,
+        write_timeout: WRITE_TIMEOUT,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+        reauth_interval,
+        auth_limits: AuthFailureLimiter::default(),
+    })
+}
+
+/// Shared state around a caller-supplied registry, for a test-only handler.
+fn shared_with_registry(
+    auth: Arc<dyn DeviceAuth>,
+    registry: Registry,
+    reauth_interval: Duration,
+) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry,
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        write_timeout: WRITE_TIMEOUT,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+        reauth_interval,
+        auth_limits: AuthFailureLimiter::default(),
+    })
+}
+
+/// A registry with a `test.slow` method that signals when it starts and then
+/// sleeps, so a test can revoke the credential while the handler is running.
+fn slow_registry(
+    data_dir: &std::path::Path,
+    delay: Duration,
+) -> (Registry, Arc<tokio::sync::Notify>) {
+    let data_dir = data_dir.to_path_buf();
+    let mut registry = Registry::with_builtin(&HandlerContext {
+        runtime_id: "rt-ws-test".into(),
+        machine_name: "testhost".into(),
+        app_version: orca_proto::APP_VERSION.into(),
+        capabilities: Vec::new(),
+        workspaces_dir: data_dir.join("workspaces"),
+        data_dir,
+    });
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_in_handler = Arc::clone(&started);
+    registry.register("test.slow", move |_params| {
+        let started = Arc::clone(&started_in_handler);
+        async move {
+            started.notify_one();
+            tokio::time::sleep(delay).await;
+            Ok(json!({"slept": true}))
+        }
+    });
+    (registry, started)
+}
+
 async fn serve(shared: Arc<Shared>) -> (SocketAddr, tokio::task::JoinHandle<io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
@@ -1252,5 +1331,273 @@ async fn an_expired_offer_token_closes_an_open_session() {
 
     client.send_request("after-expiry").await;
     expect_close(&mut client.socket, CLOSE_UNAUTHORIZED).await;
+    task.abort();
+}
+
+/// The idle timeout is an absolute deadline, not a per-read timeout: the
+/// re-validation timer firing every 100 ms must not restart it. With a 700 ms
+/// idle timeout and no traffic the session has to close inside about a second.
+#[tokio::test]
+async fn the_idle_timeout_is_not_restarted_by_revalidation_ticks() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_idle_and_reauth(
+        auth,
+        Duration::from_millis(700),
+        Duration::from_millis(100),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let started = Instant::now();
+    let message = next_message(&mut client.socket).await;
+    assert!(
+        matches!(message, Message::Close(_)),
+        "an idle session must be closed, got {message:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1_200),
+        "the idle timeout must fire despite the re-auth ticks, took {:?}",
+        started.elapsed()
+    );
+    task.abort();
+}
+
+/// Frames from the peer keep resetting the idle clock: with the same 700 ms
+/// idle / 100 ms re-auth timings, a request every 300 ms leaves the session
+/// open well past two seconds.
+#[tokio::test]
+async fn steady_requests_keep_an_idle_session_open() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_idle_and_reauth(
+        auth,
+        Duration::from_millis(700),
+        Duration::from_millis(100),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // Seven rounds at 300 ms keep the session alive for 2.1 s, three times the
+    // idle timeout.
+    for round in 0..7 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        client.send_request(&format!("keep-{round}")).await;
+        assert_eq!(client.read_reply().await["ok"], true);
+    }
+    client.send_request("still-open").await;
+    assert_eq!(client.read_reply().await["ok"], true);
+    task.abort();
+}
+
+/// A handler that runs longer than the re-validation interval is not a safe
+/// place for a revoked credential to hide: the dispatch loop re-checks on the
+/// timer, cancels the handler and closes with 4001.
+#[tokio::test]
+async fn a_long_handler_is_cancelled_when_its_credential_is_revoked() {
+    let dir = tempfile::tempdir().expect("temp");
+    let token = "lasting-token-slow-handler-abcdefghijklmnop";
+    let (registry, device_id) = seed_lasting_device(dir.path(), token);
+    let (slow, started) = slow_registry(dir.path(), Duration::from_secs(2));
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_registry(auth, slow, Duration::from_millis(100))).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(token))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let request = json!({"id": "slow", "method": "test.slow"});
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
+    // Wait until the handler really is running, then revoke under it.
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("the slow handler must start");
+    assert!(registry.revoke(&device_id).expect("revoke"));
+
+    expect_close(&mut client.socket, CLOSE_UNAUTHORIZED).await;
+    task.abort();
+}
+
+/// Rotating an offer (`clear_pending_tickets`) must also end a session that is
+/// already connected on an offer token: the ticket no longer exists.
+#[tokio::test]
+async fn rotating_offers_closes_an_open_offer_session() {
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data(auth, dir.path())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    assert_eq!(registry.clear_pending_tickets().expect("rotate"), 1);
+
+    client.send_request("after-rotate").await;
+    expect_close(&mut client.socket, CLOSE_UNAUTHORIZED).await;
+    task.abort();
+}
+
+/// A proof session re-verifies its key on the timer, so revoking the device
+/// closes it even when it never sends another request.
+#[tokio::test]
+async fn a_revoked_proof_session_is_closed_by_the_timer() {
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let signing = SigningKey::from_bytes(&[41u8; 32]);
+    let public = STANDARD.encode(signing.verifying_key().to_bytes());
+    assert!(registry
+        .set_public_key(&ticket.device_id, &public)
+        .expect("register the key"));
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data_and_reauth(
+        auth,
+        dir.path(),
+        Duration::from_millis(100),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, |hash| {
+        let message = e2ee::device_proof_message("auth", hash);
+        let signature = signing.sign(&message);
+        json!({
+            "type": "e2ee_auth",
+            "v": 2,
+            "transcriptHashB64": STANDARD.encode(hash),
+            "deviceId": ticket.device_id,
+            "deviceProofB64": STANDARD.encode(signature.to_bytes()),
+        })
+    })
+    .await
+    .expect("proof handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    assert!(registry.revoke(&ticket.device_id).expect("revoke"));
+    // Send nothing: only the re-validation timer can close this session.
+    let message = next_message(&mut client.socket).await;
+    assert_eq!(
+        close_code(&message),
+        Some(CLOSE_UNAUTHORIZED),
+        "a revoked proof session must be closed, got {message:?}"
+    );
+    task.abort();
+}
+
+/// A proof session whose registered key is replaced no longer verifies and is
+/// closed by the timer.
+#[tokio::test]
+async fn a_replaced_proof_key_closes_the_session_by_the_timer() {
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let signing = SigningKey::from_bytes(&[43u8; 32]);
+    let public = STANDARD.encode(signing.verifying_key().to_bytes());
+    assert!(registry
+        .set_public_key(&ticket.device_id, &public)
+        .expect("register the key"));
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data_and_reauth(
+        auth,
+        dir.path(),
+        Duration::from_millis(100),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, |hash| {
+        let message = e2ee::device_proof_message("auth", hash);
+        let signature = signing.sign(&message);
+        json!({
+            "type": "e2ee_auth",
+            "v": 2,
+            "transcriptHashB64": STANDARD.encode(hash),
+            "deviceId": ticket.device_id,
+            "deviceProofB64": STANDARD.encode(signature.to_bytes()),
+        })
+    })
+    .await
+    .expect("proof handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let replacement = SigningKey::from_bytes(&[44u8; 32]);
+    let replacement_public = STANDARD.encode(replacement.verifying_key().to_bytes());
+    assert!(registry
+        .set_public_key(&ticket.device_id, &replacement_public)
+        .expect("replace the key"));
+
+    let message = next_message(&mut client.socket).await;
+    assert_eq!(
+        close_code(&message),
+        Some(CLOSE_UNAUTHORIZED),
+        "a proof session with a replaced key must be closed, got {message:?}"
+    );
+    task.abort();
+}
+
+/// A registry file that becomes unreadable mid-session fails closed: the
+/// credential can no longer be verified, so the timer closes the session.
+#[tokio::test]
+async fn a_corrupt_registry_file_closes_an_open_session() {
+    let dir = tempfile::tempdir().expect("temp");
+    let token = "lasting-token-corrupt-registry-abcdefghijkl";
+    let (registry, _) = seed_lasting_device(dir.path(), token);
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data_and_reauth(
+        auth,
+        dir.path(),
+        Duration::from_millis(100),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(token))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    std::fs::write(registry.path(), b"not json").expect("corrupt the registry");
+    // Send nothing: only the re-validation timer can notice.
+    let message = next_message(&mut client.socket).await;
+    assert_eq!(
+        close_code(&message),
+        Some(CLOSE_UNAUTHORIZED),
+        "a corrupt registry must close the session, got {message:?}"
+    );
+    task.abort();
+}
+
+/// A registry file that disappears mid-session also fails closed.
+#[tokio::test]
+async fn a_deleted_registry_file_closes_an_open_session() {
+    let dir = tempfile::tempdir().expect("temp");
+    let token = "lasting-token-deleted-registry-abcdefghijkl";
+    let (registry, _) = seed_lasting_device(dir.path(), token);
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data_and_reauth(
+        auth,
+        dir.path(),
+        Duration::from_millis(100),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(token))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    std::fs::remove_file(registry.path()).expect("delete the registry");
+    let message = next_message(&mut client.socket).await;
+    assert_eq!(
+        close_code(&message),
+        Some(CLOSE_UNAUTHORIZED),
+        "a deleted registry must close the session, got {message:?}"
+    );
     task.abort();
 }
