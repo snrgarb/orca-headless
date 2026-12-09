@@ -48,6 +48,34 @@ fn require_daemon_or_skip(ptyd: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Processes whose command line names `marker`: the private TMPDIR of one test.
+///
+/// The check is deliberately scoped, never machine-wide. Cargo runs the tests
+/// in this file in parallel and other worktrees run their own suites, so any
+/// `orca-rs-bench-` process on the machine is not necessarily ours.
+fn leftover_processes(marker: &Path) -> Result<Vec<String>> {
+    let pgrep = Command::new("pgrep")
+        .args(["-af", "orca-rs|orca-ptyd"])
+        .output()
+        .context("run pgrep")?;
+    let marker = marker.display().to_string();
+    Ok(String::from_utf8_lossy(&pgrep.stdout)
+        .lines()
+        .filter(|line| line.contains(&marker))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The entries directly inside a test's private TMPDIR. `bench_client.py`
+/// creates one `orca-rs-bench-*` folder there and removes it on exit, so any
+/// entry left after `bench.sh` returned is a leak from this test's run.
+fn temp_dir_entries(tmp: &Path) -> Result<Vec<String>> {
+    Ok(std::fs::read_dir(tmp)?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect())
+}
+
 #[test]
 fn quick_benchmark_writes_the_table_and_json() -> Result<()> {
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_orca-rs"));
@@ -57,17 +85,24 @@ fn quick_benchmark_writes_the_table_and_json() -> Result<()> {
         return Ok(());
     }
 
-    let out_dir = tempfile::Builder::new()
-        .prefix("orca-rs-bench-out-")
+    // A private scratch folder with its own TMPDIR: the runtime, the PTY
+    // daemon and the fake agents then live under this test's prefix only.
+    let scratch = tempfile::Builder::new()
+        .prefix("orca-rs-bench-quick-")
         .tempdir()?;
+    let tmp = scratch.path().join("tmp");
+    let out_dir = scratch.path().join("out");
+    std::fs::create_dir_all(&tmp)?;
+    std::fs::create_dir_all(&out_dir)?;
     let output = Command::new("bash")
         .arg(repo_root().join("packaging/bench/bench.sh"))
         .args(["--quick", "--binary-dir"])
         .arg(&binary_dir)
         .arg("--out-dir")
-        .arg(out_dir.path())
+        .arg(&out_dir)
         .env_clear()
-        .env("HOME", out_dir.path())
+        .env("HOME", scratch.path())
+        .env("TMPDIR", &tmp)
         .env("PATH", "/usr/bin:/bin")
         .output()
         .context("run bench.sh --quick")?;
@@ -82,7 +117,7 @@ fn quick_benchmark_writes_the_table_and_json() -> Result<()> {
 
     let mut markdown = None;
     let mut json = None;
-    for entry in std::fs::read_dir(out_dir.path())? {
+    for entry in std::fs::read_dir(&out_dir)? {
         let path = entry?.path();
         match path.extension().and_then(|extension| extension.to_str()) {
             Some("md") => markdown = Some(path),
@@ -148,17 +183,19 @@ fn quick_benchmark_writes_the_table_and_json() -> Result<()> {
     );
     assert!(report["orcad"].is_null(), "tests never compare with orcad");
 
-    // Nothing from the run may still be alive.
-    let leftovers = Command::new("pgrep")
-        .args(["-af", "orca-rs|orca-ptyd"])
-        .output()?;
-    let text = String::from_utf8_lossy(&leftovers.stdout).into_owned();
-    for line in text.lines() {
-        assert!(
-            !line.contains("orca-rs-bench-"),
-            "leftover benchmark process: {line}"
-        );
-    }
+    // Nothing from this run may still be alive, and it may not have left its
+    // temp folder behind. Both checks name this test's private TMPDIR, so a
+    // sibling test's live run can never be mistaken for our leftover.
+    let leftovers = leftover_processes(&tmp)?;
+    assert!(
+        leftovers.is_empty(),
+        "leftover benchmark process: {leftovers:?}"
+    );
+    let dirs = temp_dir_entries(&tmp)?;
+    assert!(
+        dirs.is_empty(),
+        "the benchmark left its temp dir behind: {dirs:?}"
+    );
     Ok(())
 }
 
@@ -194,6 +231,10 @@ fn the_benchmark_refuses_to_overwrite_the_markdown_too() -> Result<()> {
         .prefix("orca-rs-bench-out-")
         .tempdir()?;
     let (markdown, _json) = result_paths(out_dir.path())?;
+    // Even though this run refuses before measuring, it gets its own TMPDIR so
+    // it can never share a temp prefix with a benchmark running beside it.
+    let tmp = out_dir.path().join("tmp");
+    std::fs::create_dir_all(&tmp)?;
     std::fs::write(&markdown, b"keep me\n")?;
     let output = Command::new("bash")
         .arg(repo_root().join("packaging/bench/bench.sh"))
@@ -203,6 +244,7 @@ fn the_benchmark_refuses_to_overwrite_the_markdown_too() -> Result<()> {
         .arg(out_dir.path())
         .env_clear()
         .env("HOME", out_dir.path())
+        .env("TMPDIR", &tmp)
         .env("PATH", "/usr/bin:/bin")
         .output()?;
     assert!(
@@ -413,15 +455,10 @@ fn a_sigterm_mid_run_leaves_no_process_and_no_temp_dir() -> Result<()> {
         leftovers.is_empty(),
         "an interrupted run left temp dirs behind: {leftovers:?}"
     );
-    let pgrep = Command::new("pgrep")
-        .args(["-af", "orca-rs-bench-"])
-        .output()?;
-    for line in String::from_utf8_lossy(&pgrep.stdout).lines() {
-        assert!(
-            !line.contains(&tmp.display().to_string())
-                && !line.contains(&scratch.path().display().to_string()),
-            "an interrupted run left a process behind: {line}"
-        );
-    }
+    let processes = leftover_processes(&tmp)?;
+    assert!(
+        processes.is_empty(),
+        "an interrupted run left a process behind: {processes:?}"
+    );
     Ok(())
 }
