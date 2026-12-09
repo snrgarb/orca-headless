@@ -402,9 +402,16 @@ mod tests {
             .prefix("orca-ptyd-scope-")
             .tempdir()?;
         let log = temp.path().join("daemon.log");
+        // The launcher records its own pid only after writing the error to the
+        // daemon log, so when that file exists the log line is already visible.
+        // Waiting on it is a condition, not a sleep that races the write.
+        let finished = temp.path().join("launcher-finished");
         let launcher = fake_launcher(
             temp.path(),
-            "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n",
+            &format!(
+                "#!/bin/sh\necho 'Failed to connect to bus' >&2\nprintf '%s' $$ > '{}'\nexit 1\n",
+                finished.display()
+            ),
         )?;
         let started = Instant::now();
         let pid = spawn_detached(
@@ -419,22 +426,28 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "a launcher that exits must not be waited on for the spawn timeout: {elapsed:?}"
         );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !finished.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the fake launcher never ran; the scope grace expired first"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let launcher_pid = std::fs::read_to_string(&finished)?.trim().to_owned();
+        assert_ne!(
+            pid.to_string(),
+            launcher_pid,
+            "spawn_detached returned the launcher, not the plain fallback"
+        );
         assert!(
             unsafe { libc::kill(pid as libc::pid_t, 0) } == 0,
             "the plain fallback must have started the daemon"
         );
         kill(pid);
-        // The launcher's stderr goes to the same log, but the fallback reopens
-        // it: give the child's write a moment before reading.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut logged = String::new();
-        while Instant::now() < deadline {
-            logged = std::fs::read_to_string(&log)?;
-            if logged.contains("Failed to connect to bus") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // The launcher's own stderr writes to the same log before it records
+        // `finished`; the condition above is what makes the read deterministic.
+        let logged = std::fs::read_to_string(&log)?;
         assert!(
             logged.contains("Failed to connect to bus"),
             "the launcher's own error stays in the daemon log: {logged}"
