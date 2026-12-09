@@ -106,16 +106,24 @@ fn ptyd_pids(data_dir: &Path) -> Vec<i32> {
 /// start, prompt, tool use, then a stop with the assistant's last message.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 # A fake Phase-1 agent for orca-rs tests. Never a real agent binary.
+# `--version` is the one probe the runtime makes outside a PTY; answer it, then
+# exit so the opencode version detection is quick and deterministic.
+case "${1:-}" in
+  --version|-v) echo "2.4.2"; exit 0 ;;
+esac
+
 name="${ORCA_AGENT_HOOK_AGENT:-fake}"
 banner="FAKE-AGENT $name ready"
 echo "$banner"
 
 # Report the config/credential path this agent resolved from its own HOME, so a
-# test can prove the launch did not move the agent's config root.
+# test can prove the launch did not move the agent's config root. The variables
+# are honoured exactly as the real agents honour them; the populated-HOME test
+# fails if a regression starts setting one.
 probe_config() {
   case "$name" in
-    claude) path="$HOME/.claude/.credentials.json" ;;
-    codex) path="$HOME/.codex/auth.json" ;;
+    claude) path="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json" ;;
+    codex) path="${CODEX_HOME:-$HOME/.codex}/auth.json" ;;
     opencode) path="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/state.json" ;;
     *) return 0 ;;
   esac
@@ -161,6 +169,9 @@ while IFS= read -r line; do
     post_hook "{\"hook_event_name\":\"SessionEnd\"}"
     break
   fi
+  # Report idle immediately after input, the way a fast agent finishes a turn.
+  # This is the shape that used to race `terminal send`'s working mark.
+  post_hook "{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"$name finished after input\"}"
 done
 "#;
 
@@ -585,6 +596,97 @@ fn a_hook_with_a_wrong_token_is_refused() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// An ended session is not re-registered by a restart
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_ended_session_token_stays_unregistered_after_a_restart() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let fakes = install_fake_agents(harness.data_dir())?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+
+    // One session ends; one stays live and supplies the new listener's port
+    // after the restart.
+    let ended = launch_agent(&harness, &fixture, "claude")?;
+    let ended_session = string_at(&ended, "/agentSessionId")?.to_owned();
+    let ended_handle = string_at(&ended, "/outcome/handle")?.to_owned();
+    let live = launch_agent(&harness, &fixture, "claude")?;
+    let live_session = string_at(&live, "/agentSessionId")?.to_owned();
+    for session in [&ended_session, &live_session] {
+        wait_for_state(&harness, session, "idle", Duration::from_secs(25))?;
+    }
+    let (old_port, ended_token) = hook_endpoint(&harness, &ended_session)?;
+
+    orca(
+        &harness,
+        &[
+            "terminal",
+            "send",
+            "--terminal",
+            &ended_handle,
+            "--text",
+            "exit",
+            "--enter",
+            "--json",
+        ],
+    )?;
+    wait_for_state(&harness, &ended_session, "done", Duration::from_secs(15))?;
+    assert_eq!(
+        post_hook(
+            &old_port,
+            &ended_token,
+            &json!({ "hook_event_name": "PermissionRequest" }).to_string()
+        )?,
+        401,
+        "SessionEnd must unregister the token before any restart"
+    );
+
+    let runtime_pid = harness.runtime_pid().context("runtime has no pid")?;
+    kill(Pid::from_raw(runtime_pid as i32), Signal::SIGTERM).context("signal the runtime")?;
+    harness.wait_runtime();
+    spawn_runtime(&mut harness, &fakes)?;
+
+    let (new_port, live_token) = hook_endpoint(&harness, &live_session)?;
+    assert_ne!(new_port, old_port, "a restart binds a new ephemeral port");
+    let (ended_port, _) = hook_endpoint(&harness, &ended_session)?;
+    assert_eq!(
+        ended_port, old_port,
+        "restore must not refresh an ended session's endpoint file"
+    );
+
+    let payload = json!({ "hook_event_name": "PermissionRequest" }).to_string();
+    assert_eq!(
+        post_hook(&new_port, &ended_token, &payload)?,
+        401,
+        "an ended session's token must not be accepted after a restart"
+    );
+    assert_eq!(
+        post_hook(&new_port, &live_token, &payload)?,
+        200,
+        "the live session's token is still registered"
+    );
+
+    orca(
+        &harness,
+        &[
+            "terminal",
+            "close",
+            "--all",
+            "--worktree",
+            &worktree_arg(&fixture),
+            "--json",
+        ],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // TC-08: agent sessions and their PTYs survive a runtime restart
 // ---------------------------------------------------------------------------
 
@@ -792,6 +894,44 @@ fn tc_tui_wait_idle_uses_agent_hooks_and_output_quiescence() -> Result<()> {
     )?;
     assert_eq!(waited["wait"]["satisfied"], true, "{waited}");
     assert_eq!(waited["wait"]["status"], "idle");
+
+    // `send` marks working before the PTY write. A fake that reports idle the
+    // instant it reads input must therefore satisfy `tui-idle` promptly
+    // instead of being overwritten back to `working` and hanging to timeout.
+    let sent_at = Instant::now();
+    orca(
+        &harness,
+        &[
+            "terminal",
+            "send",
+            "--terminal",
+            &handle,
+            "--text",
+            "ping",
+            "--enter",
+            "--json",
+        ],
+    )?;
+    let after_send = orca(
+        &harness,
+        &[
+            "terminal",
+            "wait",
+            "--terminal",
+            &handle,
+            "--for",
+            "tui-idle",
+            "--timeout-ms",
+            "20000",
+            "--json",
+        ],
+    )?;
+    assert_eq!(after_send["wait"]["satisfied"], true, "{after_send}");
+    assert!(
+        sent_at.elapsed() < Duration::from_secs(8),
+        "tui-idle after send took {:?}",
+        sent_at.elapsed()
+    );
 
     orca(
         &harness,
