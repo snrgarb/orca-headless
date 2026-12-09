@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -217,9 +217,25 @@ fn sentinel_home(harness: &Harness) -> Result<PathBuf> {
         stock.join("state/cache/blob.bin"),
         [0u8, 1, 2, 3, 0xff, 0xfe, b'\n'],
     )?;
+    // A valid-looking stock wrapper and bundle: the cutover switch reads these
+    // (it never runs them), so the enable/disable flow is exercised for real.
+    let node = stock.join("cli/node");
+    std::fs::write(&node, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755))?;
+    let bundle = stock.join("cli/index.js");
+    std::fs::write(&bundle, "// sentinel stock CLI bundle\n")?;
     std::fs::write(
         stock.join("cli/bin/orca"),
-        "#!/usr/bin/env sh\n# sentinel stock wrapper\nexit 1\n",
+        format!(
+            "#!/usr/bin/env sh\n# sentinel stock wrapper\nexport ORCA_USER_DATA_PATH='{}'\nexec '{}' '{}' \"$@\"\n",
+            stock.display(),
+            node.display(),
+            bundle.display()
+        ),
+    )?;
+    std::fs::set_permissions(
+        stock.join("cli/bin/orca"),
+        std::fs::Permissions::from_mode(0o755),
     )?;
     Ok(home)
 }
@@ -322,6 +338,33 @@ async fn orca_rs_never_touches_the_stock_config_tree() -> Result<()> {
         String::from_utf8_lossy(&paired.stdout)
     );
 
+    // The cutover switch also reads the stock wrapper (and writes only under
+    // ~/.config/orca-rs): enable, status and disable must leave the tree alone.
+    for args in [
+        ["cutover", "--enable"],
+        ["cutover", "--status"],
+        ["cutover", "--disable"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orca-rs"))
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .with_context(|| format!("run orca-rs {args:?}"))?;
+        if !output.status.success() {
+            bail!(
+                "orca-rs {args:?} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    assert!(
+        !home.join(".config/orca-rs/cutover/bin/orca").exists()
+            && !home.join(".config/orca-rs/cutover/state.json").exists(),
+        "cutover --disable removed what --enable wrote"
+    );
     drop(client);
     harness.stop_runtime();
 

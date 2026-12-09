@@ -264,6 +264,174 @@ fn a_shim_dir_inside_the_stock_tree_is_refused() -> Result<()> {
 }
 
 #[test]
+fn the_stock_shim_dir_is_refused_for_every_action() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let stock_dir = fixture.wrapper.parent().unwrap().to_path_buf();
+    let before = std::fs::read(&fixture.wrapper)?;
+    for action in ["--enable", "--disable", "--status"] {
+        let output = fixture.run(
+            &["cutover", action, "--shim-dir", stock_dir.to_str().unwrap()],
+            None,
+        )?;
+        assert!(
+            !output.status.success(),
+            "{action} must refuse a shim dir inside ~/.config/orca"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("refusing"),
+            "{action} must say why: {stderr}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&fixture.wrapper)?,
+        before,
+        "the stock wrapper must be byte-identical"
+    );
+    assert!(
+        stock_dir.is_dir(),
+        "the stock cli/bin directory must survive"
+    );
+    assert!(!fixture.state().exists(), "no marker is written");
+    Ok(())
+}
+
+#[test]
+fn disable_leaves_a_foreign_orca_file_alone() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let custom = fixture.home.path().join("custom-bin");
+    std::fs::create_dir_all(&custom)?;
+    let foreign = custom.join("orca");
+    std::fs::write(&foreign, b"#!/bin/sh\necho not-ours\n")?;
+    let output = fixture.run(
+        &[
+            "cutover",
+            "--disable",
+            "--shim-dir",
+            custom.to_str().unwrap(),
+        ],
+        None,
+    )?;
+    expect_success(&output)?;
+    assert_eq!(
+        std::fs::read(&foreign)?,
+        b"#!/bin/sh\necho not-ours\n",
+        "a file without the generated-by header is never removed"
+    );
+    assert!(custom.is_dir(), "a directory we did not create survives");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("leaving") && stderr.contains("generated-by"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn disable_does_not_remove_a_custom_dir_it_did_not_create() -> Result<()> {
+    let fixture = Fixture::new()?;
+    // Our shim in a custom dir that also holds an owner's file.
+    let custom = fixture.home.path().join("custom-bin");
+    expect_success(&fixture.run(
+        &[
+            "cutover",
+            "--enable",
+            "--shim-dir",
+            custom.to_str().unwrap(),
+        ],
+        None,
+    )?)?;
+    assert!(custom.join("orca").is_file());
+    std::fs::write(custom.join("notes.txt"), b"mine\n")?;
+    let output = fixture.run(
+        &[
+            "cutover",
+            "--disable",
+            "--shim-dir",
+            custom.to_str().unwrap(),
+        ],
+        None,
+    )?;
+    expect_success(&output)?;
+    assert!(!custom.join("orca").exists(), "our shim is removed");
+    assert_eq!(std::fs::read(custom.join("notes.txt"))?, b"mine\n");
+    assert!(custom.is_dir(), "a non-empty dir is never removed");
+    Ok(())
+}
+
+#[test]
+fn enabling_through_a_symlinked_shim_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let custom = fixture.home.path().join("shim-bin");
+    std::fs::create_dir_all(&custom)?;
+    // The attack: <dir>/orca is a symlink to the stock wrapper.
+    let before = std::fs::read(&fixture.wrapper)?;
+    std::os::unix::fs::symlink(&fixture.wrapper, custom.join("orca"))?;
+    let output = fixture.run(
+        &[
+            "cutover",
+            "--enable",
+            "--shim-dir",
+            custom.to_str().unwrap(),
+        ],
+        None,
+    )?;
+    assert!(!output.status.success(), "a symlinked shim path is refused");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert_eq!(
+        std::fs::read(&fixture.wrapper)?,
+        before,
+        "the symlink target must not be written through"
+    );
+    assert!(std::fs::symlink_metadata(custom.join("orca"))?
+        .file_type()
+        .is_symlink());
+    assert!(!fixture.state().exists(), "no marker is written");
+    Ok(())
+}
+
+#[test]
+fn enable_refuses_to_overwrite_a_foreign_orca_file() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let custom = fixture.home.path().join("shim-bin");
+    std::fs::create_dir_all(&custom)?;
+    let foreign = custom.join("orca");
+    std::fs::write(&foreign, b"#!/bin/sh\necho mine\n")?;
+    let output = fixture.run(
+        &[
+            "cutover",
+            "--enable",
+            "--shim-dir",
+            custom.to_str().unwrap(),
+        ],
+        None,
+    )?;
+    assert!(!output.status.success(), "an unrelated orca file is kept");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("refusing to overwrite"), "{stderr}");
+    assert_eq!(std::fs::read(&foreign)?, b"#!/bin/sh\necho mine\n");
+    assert!(!fixture.state().exists());
+    Ok(())
+}
+
+#[test]
+fn status_warns_when_the_recorded_bundle_is_gone() -> Result<()> {
+    let fixture = Fixture::new()?;
+    expect_success(&fixture.run(&["cutover", "--enable"], None)?)?;
+    std::fs::remove_file(&fixture.js)?;
+    let status = fixture.run(&["cutover", "--status"], None)?;
+    expect_success(&status)?;
+    let stderr = String::from_utf8_lossy(&status.stderr);
+    assert!(
+        stderr.contains("CLI bundle") && stderr.contains("gone"),
+        "status must warn about the missing bundle: {stderr}"
+    );
+    expect_success(&fixture.run(&["cutover", "--disable"], None)?)?;
+    Ok(())
+}
+
+#[test]
 fn a_missing_stock_wrapper_is_reported() -> Result<()> {
     let fixture = Fixture::new()?;
     std::fs::remove_file(&fixture.wrapper)?;
