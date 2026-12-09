@@ -195,8 +195,12 @@ fn read_file(path: &Path) -> Result<FileConfig> {
     toml::from_str(&raw).with_context(|| format!("parse config file {}", path.display()))
 }
 
-/// `ORCA_USER_DATA_PATH` if set and non-empty, else `--data-dir`, else
+/// An explicit `--data-dir` wins, else `ORCA_USER_DATA_PATH` if non-empty, else
 /// `~/.config/orca-rs`.
+///
+/// The flag winning matters when the runtime is launched from an Orca terminal:
+/// that shell already exports the stock `ORCA_USER_DATA_PATH`, and a caller who
+/// names a directory on the command line must not be silently redirected to it.
 ///
 /// Pure so the precedence can be tested without touching process-global
 /// environment variables.
@@ -205,10 +209,10 @@ pub fn resolve_data_dir(
     flag: Option<&Path>,
     home: Option<&Path>,
 ) -> Result<PathBuf> {
-    let dir = match env_value.filter(|value| !value.is_empty()) {
-        Some(value) => PathBuf::from(value),
-        None => match flag {
-            Some(path) => path.to_path_buf(),
+    let dir = match flag {
+        Some(path) => path.to_path_buf(),
+        None => match env_value.filter(|value| !value.is_empty()) {
+            Some(value) => PathBuf::from(value),
             None => {
                 let home =
                     home.context("HOME is not set; pass --data-dir or set ORCA_USER_DATA_PATH")?;
@@ -244,10 +248,14 @@ mod tests {
     }
 
     #[test]
-    fn env_beats_flag_beats_default() -> Result<()> {
+    fn flag_beats_env_beats_default() -> Result<()> {
         let env = OsString::from("/tmp/env-dir");
         assert_eq!(
             resolve_data_dir(Some(&env), Some(Path::new("/tmp/flag")), Some(&home()))?,
+            PathBuf::from("/tmp/flag")
+        );
+        assert_eq!(
+            resolve_data_dir(Some(&env), None, Some(&home()))?,
             PathBuf::from("/tmp/env-dir")
         );
         assert_eq!(
@@ -267,6 +275,10 @@ mod tests {
         assert_eq!(
             resolve_data_dir(Some(&empty), Some(Path::new("/tmp/flag")), Some(&home()))?,
             PathBuf::from("/tmp/flag")
+        );
+        assert_eq!(
+            resolve_data_dir(Some(&empty), None, Some(&home()))?,
+            home().join(".config/orca-rs")
         );
         Ok(())
     }

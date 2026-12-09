@@ -585,10 +585,7 @@ fn attach(
                         pty = %subscribed_id,
                         "client output queue full; dropping the subscription"
                     );
-                    let cursor = match &event {
-                        EventFrame::Output { offset, .. } => *offset,
-                        _ => delivered,
-                    };
+                    let cursor = gap_cursor(&event, delivered);
                     let gap = EventFrame::Gap {
                         pty_id: subscribed_id.clone(),
                         skipped: 0,
@@ -607,6 +604,16 @@ fn attach(
         previous.abort();
     }
     to_value(result)
+}
+
+/// The cursor to report when a frame could not be queued: the start of the
+/// dropped frame, which is also the end of everything the client was actually
+/// sent. Non-output frames do not advance the cursor.
+fn gap_cursor(event: &EventFrame, delivered: u64) -> u64 {
+    match event {
+        EventFrame::Output { offset, .. } => *offset,
+        _ => delivered,
+    }
 }
 
 /// Send one event frame, reporting whether the queue accepted it.
@@ -777,7 +784,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_or_create_token, token_matches};
+    use super::{gap_cursor, load_or_create_token, token_matches};
+    use crate::protocol::EventFrame;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -801,5 +809,45 @@ mod tests {
         assert!(!token_matches("abd", "abc"));
         assert!(!token_matches("abc", "abcd"));
         assert!(!token_matches("", "abc"));
+    }
+
+    #[test]
+    fn a_short_token_is_regenerated_and_persisted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("token");
+        // A crash between creating the file and writing the token used to
+        // leave this behind and be rejected forever.
+        std::fs::write(&path, "abc").expect("short token");
+        let token = load_or_create_token(&path).expect("regenerate token");
+        assert_eq!(token.len(), 64);
+        assert_ne!(token, "abc");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read token"),
+            token,
+            "the repaired token must be the one that was returned"
+        );
+        assert_eq!(load_or_create_token(&path).expect("reload"), token);
+    }
+
+    #[test]
+    fn a_dropped_output_frame_reports_its_own_offset() {
+        let output = EventFrame::Output {
+            pty_id: "pty-1".to_string(),
+            offset: 120,
+            data: String::new(),
+        };
+        // `delivered` moved past the frame already; the gap must point at the
+        // start of the frame that was dropped, not at its end.
+        assert_eq!(gap_cursor(&output, 140), 120);
+
+        let exit = EventFrame::Exit {
+            pty_id: "pty-1".to_string(),
+            status: crate::protocol::ExitStatus {
+                code: Some(0),
+                signal: None,
+                success: true,
+            },
+        };
+        assert_eq!(gap_cursor(&exit, 140), 140);
     }
 }

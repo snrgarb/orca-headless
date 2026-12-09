@@ -230,12 +230,7 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
             // delete a worktree the store now references.
             let raced = {
                 let store = open_store(&context)?;
-                let connection = store.connection();
-                match worktrees::find_by_id(connection, &id).map_err(selectors::store_error)? {
-                    Some(row) => Some(row),
-                    None => worktrees::find_by_path(connection, &target_text)
-                        .map_err(selectors::store_error)?,
-                }
+                raced_row(store.connection(), &id, &target_text)?
             };
             match raced {
                 Some(existing) => existing,
@@ -293,6 +288,20 @@ fn existing_for(
              checked out twice, and the name {name:?} does not match it",
             b.name, b.id
         ))),
+    }
+}
+
+/// The row a concurrent create may have inserted between this request's check
+/// and its insert. `Some` means the checkout now belongs to that row and must
+/// not be rolled back; `None` means this request owns it.
+fn raced_row(
+    connection: &Connection,
+    id: &str,
+    path: &str,
+) -> Result<Option<WorktreeRow>, RpcError> {
+    match worktrees::find_by_id(connection, id).map_err(selectors::store_error)? {
+        Some(row) => Ok(Some(row)),
+        None => worktrees::find_by_path(connection, path).map_err(selectors::store_error),
     }
 }
 
@@ -646,6 +655,40 @@ mod tests {
 
         // Without a scope both repos match, which is an error, not a guess.
         assert!(parent_for(connection, "repo-c", Some("feat".to_owned()), None).is_err());
+    }
+
+    #[test]
+    fn a_failed_insert_reuses_the_row_another_process_wrote() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = orca_store::Store::open_in(dir.path()).expect("store");
+        let connection = store.connection();
+        connection
+            .execute_batch(
+                "INSERT INTO repos (id, name, path, kind, created_at) VALUES
+                     ('repo-a', 'a', '/tmp/repo-a', 'git', 1);
+                 INSERT INTO worktrees
+                     (id, repo_id, name, path, branch, identity_key, created_at) VALUES
+                     ('wt-by-id', 'repo-a', 'feat', '/tmp/repo-a/feat', 'feat', 'k-id', 1),
+                     ('wt-by-path', 'repo-a', 'other', '/tmp/repo-a/other', 'other', 'k-path', 1);",
+            )
+            .expect("seed");
+
+        // The row with this id already exists: the checkout must be left alone.
+        let raced = raced_row(connection, "wt-by-id", "/tmp/repo-a/feat")
+            .expect("lookup")
+            .expect("row by id");
+        assert_eq!(raced.id, "wt-by-id");
+
+        // A row for the same path under a different id also claims it.
+        let raced = raced_row(connection, "wt-new", "/tmp/repo-a/other")
+            .expect("lookup")
+            .expect("row by path");
+        assert_eq!(raced.id, "wt-by-path");
+
+        // With no row at all the caller owns the checkout and may roll it back.
+        assert!(raced_row(connection, "wt-gone", "/tmp/repo-a/gone")
+            .expect("lookup")
+            .is_none());
     }
 
     #[test]

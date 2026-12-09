@@ -82,6 +82,7 @@ pub fn spawn_daemon(data_dir: &Path, options: &SpawnOptions) -> Result<u32> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));
+    strip_orca_environment(&mut command, std::env::vars_os());
     let mut child = command
         .spawn()
         .with_context(|| format!("spawn {} for {}", binary.display(), data_dir.display()))?;
@@ -99,6 +100,26 @@ pub fn spawn_daemon(data_dir: &Path, options: &SpawnOptions) -> Result<u32> {
         tracing::warn!(%error, "could not start the orca-ptyd reaper thread");
     }
     Ok(pid)
+}
+
+/// `ORCA_*` variables the daemon itself reads. It gets its data directory and
+/// scrollback as arguments and reads no others, so this list is empty: the
+/// daemon's environment is fixed at its first spawn and it outlives every
+/// runtime, so it must never carry the coordinator's tokens or paths.
+const DAEMON_ENV_ALLOWED: &[&str] = &[];
+
+/// Drop every `ORCA_*` the daemon does not explicitly need from its environment.
+fn strip_orca_environment(
+    command: &mut Command,
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) {
+    for (key, _) in vars {
+        if let Some(key) = key.to_str() {
+            if key.starts_with("ORCA_") && !DAEMON_ENV_ALLOWED.contains(&key) {
+                command.env_remove(key);
+            }
+        }
+    }
 }
 
 /// Resolve the daemon binary: `ORCA_PTYD_BIN`, a sibling of the current
@@ -131,4 +152,42 @@ pub fn daemon_binary() -> Result<PathBuf> {
         }
     }
     bail!("cannot find orca-ptyd; set ORCA_PTYD_BIN or put it on PATH")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_orca_environment;
+    use std::ffi::OsString;
+    use std::process::Command;
+
+    fn os(text: &str) -> OsString {
+        OsString::from(text)
+    }
+
+    #[test]
+    fn the_daemon_environment_drops_every_orca_variable() {
+        let mut command = Command::new("/bin/true");
+        strip_orca_environment(
+            &mut command,
+            [
+                (os("ORCA_AGENT_HOOK_TOKEN"), os("secret")),
+                (os("ORCA_USER_DATA"), os("/home/user/.config/orca")),
+                (os("ORCA_PTYD_BIN"), os("/tmp/orca-ptyd")),
+                (os("PATH"), os("/usr/bin:/bin")),
+            ],
+        );
+        let mut removed = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        removed.sort();
+        assert_eq!(
+            removed,
+            vec!["ORCA_AGENT_HOOK_TOKEN", "ORCA_PTYD_BIN", "ORCA_USER_DATA"]
+        );
+        assert!(!command
+            .get_envs()
+            .any(|(key, _)| key.to_string_lossy() == "PATH"));
+    }
 }

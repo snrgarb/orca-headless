@@ -922,3 +922,230 @@ fn resolve_environment_and_lifecycle() -> Result<()> {
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Environment isolation
+// ---------------------------------------------------------------------------
+
+/// Variables a runtime launched from an Orca terminal would already carry. The
+/// PTY must see none of them; `ORCA_USER_DATA_PATH` here is poison on purpose,
+/// which is why the runtime is started with `--data-dir`.
+const POISON_ENV: &[(&str, &str)] = &[
+    ("ORCA_TERMINAL_HANDLE", "term_poison"),
+    ("ORCA_AGENT_HOOK_TOKEN", "poison"),
+    ("ORCA_USER_DATA", "/nonexistent"),
+    ("ORCA_USER_DATA_PATH", "/nonexistent"),
+    ("ORCA_ENVIRONMENT", "poison"),
+];
+
+/// The `ORCA_*` variables a terminal is allowed to see, injected by the runtime.
+const INJECTED_ENV: &[&str] = &[
+    "ORCA_TERMINAL_HANDLE",
+    "ORCA_PANE_KEY",
+    "ORCA_WORKTREE_ID",
+    "ORCA_WORKSPACE_ID",
+    "ORCA_WORKTREE_PATH",
+    "ORCA_USER_DATA_PATH",
+];
+
+fn spawn_poisoned_runtime(harness: &mut Harness) -> Result<()> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca-rs"));
+    command
+        .arg("serve")
+        .arg("--data-dir")
+        .arg(harness.data_dir());
+    let ptyd = Path::new(env!("CARGO_BIN_EXE_orca-rs")).with_file_name("orca-ptyd");
+    let mut env = POISON_ENV
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect::<Vec<_>>();
+    if ptyd.is_file() {
+        env.push(("ORCA_PTYD_BIN".to_string(), ptyd.display().to_string()));
+    }
+    harness.spawn_runtime_with_env(&mut command, &env)?;
+    Ok(())
+}
+
+/// A child process to end when the test finishes, including after a panic.
+struct ChildGuard(u32);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = kill(Pid::from_raw(self.0 as i32), Signal::SIGKILL);
+    }
+}
+
+fn environment_lines(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .skip_while(|line| !line.contains("ENVBEGIN"))
+        .skip(1)
+        .take_while(|line| !line.contains("ENVEND"))
+        .collect()
+}
+
+#[test]
+fn terminals_do_not_inherit_the_runtime_orca_environment() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    spawn_poisoned_runtime(&mut harness)?;
+    let fixture = fixture(&harness)?;
+    let handle = create_terminal(&harness, &fixture, &[])?;
+
+    // Print a sentinel around `env` so a prompt or echoed command cannot blur
+    // where the environment starts and ends.
+    send(
+        &harness,
+        &handle,
+        "printf 'ENVBEGIN\\n'; env; printf 'ENVEND\\n'",
+        true,
+    )?;
+    let read = read_until(&harness, &handle, None, "ENVEND", Duration::from_secs(10))?;
+    let output = read["output"].as_str().unwrap_or_default();
+    let lines = environment_lines(output);
+    assert!(!lines.is_empty(), "no environment in {output:?}");
+
+    let mut seen = std::collections::BTreeMap::new();
+    for line in lines {
+        if let Some((key, value)) = line.split_once('=') {
+            if key.starts_with("ORCA_") {
+                seen.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+    let expected = INJECTED_ENV
+        .iter()
+        .map(|key| (*key).to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        seen.keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected,
+        "a terminal may only see the injected ORCA_* variables: {seen:?}"
+    );
+    assert_eq!(seen["ORCA_TERMINAL_HANDLE"], handle);
+    assert_eq!(seen["ORCA_WORKTREE_ID"], fixture.worktree_id);
+    assert_eq!(seen["ORCA_WORKSPACE_ID"], fixture.worktree_id);
+    assert_eq!(
+        seen["ORCA_WORKTREE_PATH"],
+        fixture.path.display().to_string()
+    );
+    assert_eq!(
+        seen["ORCA_USER_DATA_PATH"],
+        harness.data_dir().display().to_string(),
+        "the injected data path must be this runtime's, not the poison value"
+    );
+    assert!(
+        seen["ORCA_PANE_KEY"].starts_with("pane-"),
+        "ORCA_PANE_KEY: {:?}",
+        seen["ORCA_PANE_KEY"]
+    );
+    // The injected pane key is this terminal's own, not a stale one.
+    let pane = raw(
+        &harness,
+        "terminal.resolvePane",
+        Some(&json!({ "paneKey": seen["ORCA_PANE_KEY"] })),
+    )?;
+    assert_eq!(pane["terminal"]["handle"].as_str(), Some(handle.as_str()));
+    for (key, value) in POISON_ENV {
+        assert!(
+            !output.contains(value),
+            "{key}={value} leaked into the terminal"
+        );
+    }
+
+    // The daemon outlives runtimes and fixes its environment at the first
+    // spawn, so it must not carry the coordinator's variables either.
+    let pids = ptyd_pids(harness.data_dir());
+    assert!(!pids.is_empty(), "no orca-ptyd for the terminal");
+    for pid in pids {
+        let environ = std::fs::read(format!("/proc/{pid}/environ"))
+            .with_context(|| format!("read /proc/{pid}/environ"))?;
+        let entries = environ
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| String::from_utf8(entry.to_vec()).ok())
+            .collect::<Vec<_>>();
+        for entry in &entries {
+            assert!(!entry.starts_with("ORCA_"), "orca-ptyd inherited {entry:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_read_only_list_does_not_restart_a_dead_daemon() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    spawn_runtime(&mut harness, None)?;
+    let fixture = fixture(&harness)?;
+    let handle = create_terminal(&harness, &fixture, &[])?;
+    let shown = orca(
+        &harness,
+        &["terminal", "show", "--terminal", &handle, "--json"],
+    )?;
+    let child = shown["terminal"]["pid"]
+        .as_u64()
+        .context("show did not return the child pid")?;
+    let _child = ChildGuard(child as u32);
+
+    // Kill the daemon under the live runtime. Its child goes with it.
+    let pids = ptyd_pids(harness.data_dir());
+    assert!(
+        !pids.is_empty(),
+        "the terminal should have started orca-ptyd"
+    );
+    for pid in &pids {
+        kill(Pid::from_raw(*pid), Signal::SIGKILL).context("kill orca-ptyd")?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ptyd_pids(harness.data_dir()).is_empty() {
+        if Instant::now() > deadline {
+            bail!("orca-ptyd did not die");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // A read-only list must not bring a replacement daemon up, and must report
+    // the row honestly rather than a stale "running".
+    let listed = orca(
+        &harness,
+        &[
+            "terminal",
+            "list",
+            "--worktree",
+            &worktree_arg(&fixture),
+            "--json",
+        ],
+    )?;
+    let row = row_for(&listed, &handle).with_context(|| format!("terminal missing: {listed}"))?;
+    assert_eq!(row["connected"], false, "{row}");
+    assert_eq!(row["orphaned"], true, "{row}");
+    assert_eq!(row["status"], "exited", "{row}");
+    assert!(
+        ptyd_pids(harness.data_dir()).is_empty(),
+        "terminal list started a new orca-ptyd"
+    );
+
+    // The daemon status command says the same, and also does not spawn one.
+    let status = orca(&harness, &["terminal-daemon", "status", "--json"])?;
+    assert_eq!(
+        string_at(&status, "/daemon/verdict")?,
+        "exited",
+        "status must report the daemon gone, not live: {status}"
+    );
+    assert!(status["severed"].is_null(), "{status}");
+    assert!(
+        ptyd_pids(harness.data_dir()).is_empty(),
+        "terminal-daemon status started a new orca-ptyd"
+    );
+    Ok(())
+}

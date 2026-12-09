@@ -10,10 +10,11 @@
 //! own `shutdown` request. Only the pid the caller was shown may be ended, so a
 //! daemon that was already replaced is never killed by a stale request.
 
-use orca_proto::{codes, RpcError};
+use orca_proto::RpcError;
 use orca_ptyd::client::Client;
 use serde_json::{json, Value};
 
+use crate::handlers::terminal::pty_unavailable;
 use crate::handlers::{params, register_async};
 use crate::registry::{HandlerContext, Registry};
 
@@ -66,13 +67,6 @@ fn program_files_gone(pid: u32) -> bool {
         // not reported as severed: unknown is not the same as broken.
         Err(_) => false,
     }
-}
-
-fn pty_unavailable(error: &anyhow::Error) -> RpcError {
-    RpcError::new(
-        codes::INTERNAL_ERROR,
-        format!("could not query the terminal daemon: {error}"),
-    )
 }
 
 async fn severed_status(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {

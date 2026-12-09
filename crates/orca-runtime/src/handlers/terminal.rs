@@ -67,14 +67,29 @@ pub fn register(registry: &mut Registry, context: &HandlerContext) {
 // Daemon and store plumbing
 // ---------------------------------------------------------------------------
 
-/// Attach to the data folder's daemon, spawning it if this is the first call.
-async fn client(context: &HandlerContext) -> Result<Client, RpcError> {
+/// Attach to the data folder's daemon without starting one.
+///
+/// Read paths (`list`, `show`, `resolve*`, `severedStatus`) must never spawn a
+/// daemon: doing so would turn a status command into a lifecycle event and
+/// hide that the old daemon is gone.
+async fn connect(context: &HandlerContext) -> Result<Client, RpcError> {
+    Client::connect(&context.data_dir)
+        .await
+        .map_err(|error| pty_unavailable(&error))
+}
+
+/// Attach to the daemon, starting it when this is the first terminal.
+///
+/// Only `terminal.create` may do this: a daemon's environment is fixed at its
+/// first spawn, so a read-only request must never decide what it inherits.
+async fn connect_or_spawn(context: &HandlerContext) -> Result<Client, RpcError> {
     Client::connect_or_spawn(&context.data_dir)
         .await
         .map_err(|error| pty_unavailable(&error))
 }
 
-fn pty_unavailable(error: &anyhow::Error) -> RpcError {
+/// A failure to reach the daemon at all. Shared with `terminal_daemon`.
+pub(super) fn pty_unavailable(error: &anyhow::Error) -> RpcError {
     RpcError::new(
         codes::INTERNAL_ERROR,
         format!("could not reach the terminal daemon: {error}"),
@@ -95,7 +110,6 @@ fn pty_code(code: &str) -> &'static str {
         "not_found" => "terminal_gone",
         "pty_exited" => "terminal_exited",
         "unauthorized" => codes::UNAUTHORIZED,
-        "version_mismatch" => codes::INTERNAL_ERROR,
         _ => codes::INTERNAL_ERROR,
     }
 }
@@ -261,75 +275,136 @@ fn exit_code(status: ExitStatus) -> Option<i32> {
 // create
 // ---------------------------------------------------------------------------
 
-async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
-    let params = params::object(params)?;
-    let worktree_selector = params::required_str(&params, "worktree")?;
-    let command = params::optional_str(&params, "command")?;
-    if let Some(shell) = params::optional_str(&params, "shell")? {
-        return Err(RpcError::new(
-            codes::INVALID_ARGUMENT,
-            format!(
-                "This host does not support terminal shell selection (requested {shell:?}); \
-                 it runs the login shell. Omit --shell."
-            ),
-        ));
+/// The parts of a `terminal.create` request the handler needs.
+struct CreateRequest {
+    worktree: String,
+    command: Option<String>,
+    title: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+impl CreateRequest {
+    fn parse(params: &serde_json::Map<String, Value>) -> Result<Self, RpcError> {
+        if let Some(shell) = params::optional_str(params, "shell")? {
+            return Err(RpcError::new(
+                codes::INVALID_ARGUMENT,
+                format!(
+                    "This host does not support terminal shell selection (requested {shell:?}); \
+                     it runs the login shell. Omit --shell."
+                ),
+            ));
+        }
+        let mut env = BTreeMap::new();
+        for (key, value) in params::optional_object(params, "env")? {
+            let Some(value) = value.as_str() else {
+                return Err(params::invalid("env", &format!("{key:?} must be a string")));
+            };
+            env.insert(key, value.to_owned());
+        }
+        Ok(Self {
+            worktree: params::required_str(params, "worktree")?,
+            command: params::optional_str(params, "command")?,
+            title: params::optional_str(params, "title")?,
+            env,
+        })
     }
-    let title = params::optional_str(&params, "title")?;
+}
 
-    let (worktree, handle, pane_key) = {
-        let store = open_store(&context)?;
-        let connection = store.connection();
-        let worktree = resolve_worktree(connection, &worktree_selector)?;
-        let handle = new_id(ids::terminal_handle())?;
-        let pane_key = new_id(ids::pane_key())?;
-        terminals::insert(
-            connection,
-            &NewTerminal {
-                handle: &handle,
-                worktree_id: Some(&worktree.id),
-                pane_key: &pane_key,
-                title: title.as_deref(),
-                created_at: now(),
-            },
-        )
-        .map_err(selectors::store_error)?;
-        (worktree, handle, pane_key)
-    };
-
-    let daemon = client(&context).await?;
-    let created = daemon
-        .create(create_params(&context, &worktree, &handle, &pane_key))
-        .await;
-    let created = match created {
+async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+    let request = CreateRequest::parse(&params::object(params)?)?;
+    let (worktree, handle, pane_key) = insert_terminal_row(&context, &request)?;
+    let daemon = connect_or_spawn(&context).await?;
+    let spawned = spawn_pty(&context, &daemon, &worktree, &handle, &pane_key, &request).await;
+    let created = match spawned {
         Ok(created) => created,
         Err(error) => {
             // A failed spawn must not leave a handle behind that can never run.
-            let store = open_store(&context)?;
-            let _ = terminals::delete(store.connection(), &handle);
-            return Err(pty_error(error));
+            if let Ok(store) = open_store(&context) {
+                let _ = terminals::delete(store.connection(), &handle);
+            }
+            return Err(error);
         }
     };
-    {
-        let store = open_store(&context)?;
-        terminals::set_pty(
-            store.connection(),
-            &handle,
-            &created.pty_id,
-            created.pid,
-            now(),
-        )
-        .map_err(selectors::store_error)?;
-    }
+    let warning = match request.command {
+        Some(command) => write_initial_command(&daemon, &created.pty_id, &command).await,
+        None => None,
+    };
+    Ok(created_response(&handle, &created, request.title, warning))
+}
 
-    let mut warning = None;
-    if let Some(command) = command {
-        let mut line = command;
-        line.push('\n');
-        if let Err(error) = daemon.write(&created.pty_id, line.as_bytes()).await {
-            warning = Some(format!("the command could not be written: {error}"));
-        }
-    }
+/// Insert the durable row before anything is spawned, so a handle exists even
+/// while the PTY is starting.
+fn insert_terminal_row(
+    context: &HandlerContext,
+    request: &CreateRequest,
+) -> Result<(WorktreeRow, String, String), RpcError> {
+    let store = open_store(context)?;
+    let connection = store.connection();
+    let worktree = resolve_worktree(connection, &request.worktree)?;
+    let handle = new_id(ids::terminal_handle())?;
+    let pane_key = new_id(ids::pane_key())?;
+    terminals::insert(
+        connection,
+        &NewTerminal {
+            handle: &handle,
+            worktree_id: Some(&worktree.id),
+            pane_key: &pane_key,
+            title: request.title.as_deref(),
+            created_at: now(),
+        },
+    )
+    .map_err(selectors::store_error)?;
+    Ok((worktree, handle, pane_key))
+}
 
+/// Ask the daemon for the PTY, then record its id and pid on the row.
+async fn spawn_pty(
+    context: &HandlerContext,
+    daemon: &Client,
+    worktree: &WorktreeRow,
+    handle: &str,
+    pane_key: &str,
+    request: &CreateRequest,
+) -> Result<orca_ptyd::CreateResult, RpcError> {
+    let created = daemon
+        .create(create_params(
+            context,
+            worktree,
+            handle,
+            pane_key,
+            &request.env,
+        ))
+        .await
+        .map_err(pty_error)?;
+    let store = open_store(context)?;
+    terminals::set_pty(
+        store.connection(),
+        handle,
+        &created.pty_id,
+        created.pid,
+        now(),
+    )
+    .map_err(selectors::store_error)?;
+    Ok(created)
+}
+
+/// Type the requested command into the new shell; a failure becomes a warning
+/// rather than losing the terminal that did start.
+async fn write_initial_command(daemon: &Client, pty_id: &str, command: &str) -> Option<String> {
+    let mut line = command.to_owned();
+    line.push('\n');
+    match daemon.write(pty_id, line.as_bytes()).await {
+        Ok(()) => None,
+        Err(error) => Some(format!("the command could not be written: {error}")),
+    }
+}
+
+fn created_response(
+    handle: &str,
+    created: &orca_ptyd::CreateResult,
+    title: Option<String>,
+    warning: Option<String>,
+) -> Value {
     let mut terminal = json!({
         "handle": handle,
         "pid": created.pid,
@@ -341,7 +416,7 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
     if let Some(warning) = warning {
         terminal["warning"] = json!(warning);
     }
-    Ok(json!({ "terminal": terminal }))
+    json!({ "terminal": terminal })
 }
 
 /// The PTY a new terminal runs: the login shell, in the worktree, with the
@@ -351,6 +426,7 @@ fn create_params(
     worktree: &WorktreeRow,
     handle: &str,
     pane_key: &str,
+    caller_env: &BTreeMap<String, String>,
 ) -> CreateParams {
     let shell = std::env::var("SHELL")
         .ok()
@@ -358,7 +434,34 @@ fn create_params(
         .unwrap_or_else(|| "/bin/sh".to_owned());
     let mut params = CreateParams::new(vec![shell]);
     params.cwd = Some(worktree.path.clone());
-    let mut env = BTreeMap::new();
+    params.env_clear = true;
+    params.env = terminal_env(context, worktree, handle, pane_key, caller_env);
+    params
+}
+
+/// The explicit environment of a new terminal.
+///
+/// The PTY starts from an empty environment: inheriting the daemon's would also
+/// inherit whatever the runtime was launched with, including the stock Orca
+/// `ORCA_*` coordination variables when it runs inside an Orca terminal. Only
+/// the allowlist below, the caller's own variables and the injected identity
+/// are passed on.
+fn terminal_env(
+    context: &HandlerContext,
+    worktree: &WorktreeRow,
+    handle: &str,
+    pane_key: &str,
+    caller_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = inherited_env(&context.data_dir);
+    env.extend(
+        caller_env
+            .iter()
+            .filter(|(key, _)| !key.starts_with("ORCA_"))
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    // The injected identity always wins and is the only ORCA_* a terminal may
+    // see; a caller cannot smuggle another one in.
     env.insert("ORCA_TERMINAL_HANDLE".to_owned(), handle.to_owned());
     env.insert("ORCA_PANE_KEY".to_owned(), pane_key.to_owned());
     env.insert("ORCA_WORKTREE_ID".to_owned(), worktree.id.clone());
@@ -368,9 +471,58 @@ fn create_params(
         "ORCA_USER_DATA_PATH".to_owned(),
         context.data_dir.display().to_string(),
     );
-    env.insert("TERM".to_owned(), "xterm-256color".to_owned());
-    params.env = env;
-    params
+    env
+}
+
+/// The variables a terminal may inherit from the runtime, by exact name.
+const TERMINAL_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "SSH_AUTH_SOCK",
+    "COLORTERM",
+];
+
+/// Additional families a terminal may inherit (`LC_*`, `XDG_*`), except any
+/// value that points at an Orca data directory.
+const TERMINAL_ENV_PREFIXES: &[&str] = &["LC_", "XDG_"];
+
+fn inherited_env(data_dir: &std::path::Path) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        let Some(key) = key.to_str() else { continue };
+        let allowed = TERMINAL_ENV_ALLOWLIST.contains(&key)
+            || TERMINAL_ENV_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix));
+        if !allowed {
+            continue;
+        }
+        if key.starts_with("XDG_") && points_at_orca_data(value.as_os_str(), data_dir) {
+            continue;
+        }
+        if let Some(value) = value.to_str() {
+            env.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    env.entry("TERM".to_owned())
+        .or_insert_with(|| "xterm-256color".to_owned());
+    env
+}
+
+/// Whether an inherited path points at the runtime's own data folder or at the
+/// stock Orca config: a terminal must never be handed those.
+fn points_at_orca_data(value: &std::ffi::OsStr, data_dir: &std::path::Path) -> bool {
+    let path = std::path::Path::new(value);
+    path.starts_with(data_dir) || path.to_string_lossy().contains("/.config/orca")
 }
 
 // ---------------------------------------------------------------------------
@@ -397,20 +549,26 @@ async fn list(context: HandlerContext, params: Option<Value>) -> Result<Value, R
     };
     let total = rows.len();
 
-    let daemon = client(&context).await?;
-    let known = daemon
-        .list()
-        .await
-        .map_err(pty_error)?
-        .into_iter()
-        .map(|info| (info.pty_id.clone(), info))
-        .collect::<std::collections::HashMap<_, _>>();
+    // A missing daemon is not a reason to start one: every stored row is then
+    // reported as disconnected/orphaned, and `terminalDaemon.severedStatus`
+    // says what happened to the daemon itself.
+    let daemon = connect(&context).await.ok();
+    let known = match &daemon {
+        Some(daemon) => daemon
+            .list()
+            .await
+            .map_err(pty_error)?
+            .into_iter()
+            .map(|info| (info.pty_id.clone(), info))
+            .collect::<std::collections::HashMap<_, _>>(),
+        None => std::collections::HashMap::new(),
+    };
 
     let mut terminals = Vec::with_capacity(rows.len());
     for row in rows.iter().take(limit.unwrap_or(u64::MAX) as usize) {
         let pty = row.pty_id.as_deref().and_then(|pty_id| known.get(pty_id));
-        let preview = match (pty.is_some(), row.pty_id.as_deref()) {
-            (true, Some(pty_id)) => match daemon.snapshot(pty_id).await {
+        let preview = match (pty.is_some(), row.pty_id.as_deref(), &daemon) {
+            (true, Some(pty_id), Some(daemon)) => match daemon.snapshot(pty_id).await {
                 Ok(snapshot) => codec::decode(&snapshot.data)
                     .ok()
                     .and_then(|bytes| preview(&bytes)),
@@ -477,8 +635,12 @@ async fn show(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         let store = open_store(&context)?;
         find_terminal(store.connection(), &selector)?
     };
-    let daemon = client(&context).await?;
-    let observation = observe(&daemon, &row).await?;
+    let observation = match connect(&context).await {
+        Ok(daemon) => observe(&daemon, &row).await?,
+        // No daemon: the PTY is gone, so the row is orphaned rather than a
+        // reason to start a fresh daemon behind the caller's back.
+        Err(_) => Observation::Missing,
+    };
     let row = {
         let store = open_store(&context)?;
         record_observation(store.connection(), &row, &observation)?
@@ -535,7 +697,7 @@ async fn read(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         let store = open_store(&context)?;
         find_terminal(store.connection(), &selector)?
     };
-    let daemon = client(&context).await?;
+    let daemon = connect(&context).await?;
     let observation = observe(&daemon, &row).await?;
     let row = {
         let store = open_store(&context)?;
@@ -583,6 +745,23 @@ struct ReadPage {
     trailing_newline: bool,
 }
 
+/// One line selected for a page, and how many bytes of it the cursor already
+/// covered.
+#[derive(Debug, Clone, Copy)]
+struct SelectedLine {
+    span: LineSpan,
+    skip: usize,
+}
+
+/// The selected lines plus the cursor and flags a read reports.
+struct Page {
+    lines: Vec<SelectedLine>,
+    next: u64,
+    truncated: bool,
+    limited: bool,
+    trailing_newline: bool,
+}
+
 /// Turn a snapshot into the lines a cursor read returns.
 ///
 /// A cursor read pages *forward* from the cursor, which is what makes two reads
@@ -597,77 +776,141 @@ fn read_page(
 ) -> ReadPage {
     let oldest = latest.saturating_sub(bytes.len() as u64);
     let spans = line_spans(bytes);
-    let mut truncated = false;
-    let mut limited = false;
-    let mut selected = Vec::new();
-
-    let (next, trailing_newline) = match cursor {
-        Some(cursor) if !screen => {
-            truncated = cursor < oldest;
-            let cursor = cursor.clamp(oldest, latest);
-            // Resume *inside* the line that spans the cursor: the bytes before
-            // it were already returned, so a byte-accurate cursor never repeats
-            // them. When the cursor sits on a line boundary, this is a no-op.
-            let begin = spans
-                .iter()
-                .position(|span| oldest + span.end as u64 >= cursor && span.end > 0)
-                .unwrap_or(spans.len());
-            let mut used = 0usize;
-            for (index, span) in spans.iter().enumerate().skip(begin) {
-                if selected.len() >= limit || used + span.byte_len() > MAX_READ_BYTES {
-                    limited = true;
-                    break;
-                }
-                let skip = if index == begin {
-                    (cursor.saturating_sub(oldest + span.start as u64)) as usize
-                } else {
-                    0
-                };
-                if skip >= span.end - span.start && !span.has_newline {
-                    continue;
-                }
-                used += span.byte_len();
-                selected.push((index, *span, skip.min(span.end - span.start)));
-            }
-            let next = selected
-                .last()
-                .map(|(index, span, _)| span_end(oldest, *index, *span))
-                .unwrap_or(cursor);
-            let trailing_newline = selected.last().is_some_and(|(_, span, _)| span.has_newline);
-            (next, trailing_newline)
-        }
-        _ => {
-            let begin = spans.len().saturating_sub(limit);
-            limited = spans.len() > limit;
-            let mut used = 0usize;
-            for (index, span) in spans.iter().enumerate().skip(begin) {
-                if used + span.byte_len() > MAX_READ_BYTES {
-                    limited = true;
-                    break;
-                }
-                used += span.byte_len();
-                selected.push((index, *span, 0));
-            }
-            (latest, bytes.last() == Some(&b'\n'))
-        }
+    let page = match cursor {
+        Some(cursor) if !screen => cursor_page(&spans, oldest, latest, cursor, limit),
+        _ => tail_page(bytes, &spans, latest, limit),
     };
-
-    let lines = selected
+    let lines = page
+        .lines
         .iter()
-        .map(|(_, span, skip)| {
-            sanitize(&String::from_utf8_lossy(
-                &bytes[span.start + skip..span.end],
-            ))
+        .map(|line| {
+            let length = line.span.end - line.span.start;
+            let start = line.span.start + line.skip.min(length);
+            sanitize(&String::from_utf8_lossy(&bytes[start..line.span.end]))
         })
         .collect::<Vec<_>>();
     ReadPage {
         lines,
-        next,
+        next: complete_cursor(bytes, oldest, page.next),
         oldest,
         latest,
+        truncated: page.truncated,
+        limited: page.limited,
+        trailing_newline: page.trailing_newline,
+    }
+}
+
+/// A read from a cursor, which continues inside the line that spans it.
+fn cursor_page(spans: &[LineSpan], oldest: u64, latest: u64, cursor: u64, limit: usize) -> Page {
+    let truncated = cursor < oldest;
+    let cursor = cursor.clamp(oldest, latest);
+    // Resume *inside* the line that spans the cursor: the bytes before it were
+    // already returned, so a byte-accurate cursor never repeats them. When the
+    // cursor sits on a line boundary, this is a no-op.
+    let begin = spans
+        .iter()
+        .position(|span| oldest + span.end as u64 >= cursor && span.end > 0)
+        .unwrap_or(spans.len());
+    let mut selected = Vec::new();
+    let mut limited = false;
+    let mut used = 0usize;
+    for (index, span) in spans.iter().enumerate().skip(begin) {
+        if selected.len() >= limit || used + span.byte_len() > MAX_READ_BYTES {
+            limited = true;
+            break;
+        }
+        let skip = if index == begin {
+            cursor.saturating_sub(oldest + span.start as u64) as usize
+        } else {
+            0
+        };
+        if skip >= span.end - span.start && !span.has_newline {
+            continue;
+        }
+        used += span.byte_len();
+        selected.push(SelectedLine {
+            span: *span,
+            skip: skip.min(span.end - span.start),
+        });
+    }
+    let next = selected
+        .last()
+        .map(|line| span_end(oldest, line.span))
+        .unwrap_or(cursor);
+    let trailing_newline = selected.last().is_some_and(|line| line.span.has_newline);
+    Page {
+        lines: selected,
+        next,
         truncated,
         limited,
         trailing_newline,
+    }
+}
+
+/// A read without a cursor: the last `limit` lines of the snapshot.
+fn tail_page(bytes: &[u8], spans: &[LineSpan], latest: u64, limit: usize) -> Page {
+    let begin = spans.len().saturating_sub(limit);
+    let mut limited = spans.len() > limit;
+    let mut selected = Vec::new();
+    let mut used = 0usize;
+    for span in spans.iter().skip(begin) {
+        if used + span.byte_len() > MAX_READ_BYTES {
+            limited = true;
+            break;
+        }
+        used += span.byte_len();
+        selected.push(SelectedLine {
+            span: *span,
+            skip: 0,
+        });
+    }
+    Page {
+        lines: selected,
+        next: latest,
+        truncated: false,
+        limited,
+        trailing_newline: bytes.last() == Some(&b'\n'),
+    }
+}
+
+/// Hold a cursor at the last complete UTF-8 boundary when the snapshot ends in
+/// the middle of a codepoint, so the next read can deliver that codepoint whole
+/// instead of a replacement character.
+fn complete_cursor(bytes: &[u8], oldest: u64, cursor: u64) -> u64 {
+    let offset = cursor.saturating_sub(oldest) as usize;
+    if offset < bytes.len() {
+        // The read stopped at a line boundary, not at the end of the snapshot.
+        return cursor;
+    }
+    oldest + complete_utf8_len(bytes) as u64
+}
+
+/// The length of the longest prefix of `bytes` that ends on a codepoint
+/// boundary.
+fn complete_utf8_len(bytes: &[u8]) -> usize {
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    if start == 0 {
+        // Nothing but continuation bytes: no boundary can be salvaged.
+        return bytes.len();
+    }
+    let width = match bytes[start - 1] {
+        0xF0..=0xF7 => 4,
+        0xE0..=0xEF => 3,
+        0xC0..=0xDF => 2,
+        _ => 1,
+    };
+    let covered = bytes.len() - (start - 1);
+    if covered == width {
+        bytes.len()
+    } else if covered < width {
+        // An incomplete codepoint: hold it back from its lead byte.
+        start - 1
+    } else {
+        // A continuation run with no lead that explains it.
+        start
     }
 }
 
@@ -708,7 +951,7 @@ fn line_spans(bytes: &[u8]) -> Vec<LineSpan> {
     spans
 }
 
-fn span_end(oldest: u64, _index: usize, span: LineSpan) -> u64 {
+fn span_end(oldest: u64, span: LineSpan) -> u64 {
     oldest + span.end as u64 + u64::from(span.has_newline)
 }
 
@@ -806,7 +1049,7 @@ async fn send(context: HandlerContext, params: Option<Value>) -> Result<Value, R
     }
     let bytes_written = payload.len();
 
-    let daemon = client(&context).await?;
+    let daemon = connect(&context).await?;
     let Some(pty_id) = row.pty_id.as_deref() else {
         return Ok(refused(&row.handle, "the terminal has exited"));
     };
@@ -905,7 +1148,7 @@ async fn wait_for_exit(
         return Ok(WaitOutcome::Exited(row.exit_code));
     }
     let deadline = tokio::time::Instant::now() + timeout;
-    let daemon = client(context).await?;
+    let daemon = connect(context).await?;
     let Some(pty_id) = row.pty_id.as_deref() else {
         return Ok(WaitOutcome::Exited(row.exit_code));
     };
@@ -985,7 +1228,7 @@ async fn close(context: HandlerContext, params: Option<Value>) -> Result<Value, 
         let store = open_store(&context)?;
         find_terminal(store.connection(), &selector)?
     };
-    let daemon = client(&context).await?;
+    let daemon = connect(&context).await?;
     let killed = close_pty(&daemon, &row).await?;
     {
         let store = open_store(&context)?;
@@ -1009,7 +1252,7 @@ async fn stop(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         let worktree = resolve_worktree(connection, &selector)?;
         terminals::list(connection, Some(&worktree.id)).map_err(selectors::store_error)?
     };
-    let daemon = client(&context).await?;
+    let daemon = connect(&context).await?;
     let mut stopped = 0u64;
     for row in rows {
         let Some(pty_id) = row.pty_id.as_deref() else {
@@ -1046,7 +1289,7 @@ async fn close_all(context: HandlerContext, params: Option<Value>) -> Result<Val
         let worktree = resolve_worktree(connection, &selector)?;
         terminals::list(connection, Some(&worktree.id)).map_err(selectors::store_error)?
     };
-    let daemon = client(&context).await?;
+    let daemon = connect(&context).await?;
     let mut closed = 0u64;
     let mut stopped = 0u64;
     for row in rows {
@@ -1079,8 +1322,9 @@ pub(crate) async fn forget_worktree(context: &HandlerContext, worktree_id: &str)
     if rows.is_empty() {
         return;
     }
-    // A missing daemon is fine: with it gone its children are gone too.
-    if let Ok(daemon) = Client::connect_or_spawn(&context.data_dir).await {
+    // A missing daemon is fine: with it gone its children are gone too, and a
+    // worktree removal must not start a new one.
+    if let Ok(daemon) = Client::connect(&context.data_dir).await {
         for row in &rows {
             if let Err(error) = close_pty(&daemon, row).await {
                 tracing::warn!(handle = %row.handle, ?error, "could not stop a terminal");
@@ -1183,25 +1427,29 @@ async fn resolve_active(context: HandlerContext, params: Option<Value>) -> Resul
     if rows.is_empty() {
         return Err(no_active_terminal(&worktree));
     }
-    // Check the daemon so a stale `running` row is not reported as active.
-    let live = {
-        let daemon = client(&context).await?;
-        let known = daemon
-            .list()
-            .await
-            .map_err(pty_error)?
-            .into_iter()
-            .filter(|info| !info.exited)
-            .map(|info| info.pty_id)
-            .collect::<std::collections::HashSet<_>>();
-        rows.iter()
-            .filter(|row| {
-                row.pty_id
-                    .as_deref()
-                    .is_some_and(|pty_id| known.contains(pty_id))
-            })
-            .max_by_key(|row| row.created_at)
-            .map(|row| row.handle.clone())
+    // Check the daemon so a stale `running` row is not reported as active. A
+    // missing daemon means nothing can be live, and is not an excuse to start
+    // one.
+    let live = match connect(&context).await {
+        Ok(daemon) => {
+            let known = daemon
+                .list()
+                .await
+                .map_err(pty_error)?
+                .into_iter()
+                .filter(|info| !info.exited)
+                .map(|info| info.pty_id)
+                .collect::<std::collections::HashSet<_>>();
+            rows.iter()
+                .filter(|row| {
+                    row.pty_id
+                        .as_deref()
+                        .is_some_and(|pty_id| known.contains(pty_id))
+                })
+                .max_by_key(|row| row.created_at)
+                .map(|row| row.handle.clone())
+        }
+        Err(_) => None,
     };
     let handle = live.ok_or_else(|| no_active_terminal(&worktree))?;
     Ok(json!({
@@ -1233,7 +1481,7 @@ async fn resolve_identity(
     let Some(row) = row else {
         return Ok(json!({ "identity": { "live": false, "handle": selector } }));
     };
-    let live = match client(&context).await {
+    let live = match connect(&context).await {
         Ok(daemon) => match observe(&daemon, &row).await {
             Ok(observation) => !observation.exited(),
             Err(_) => false,
@@ -1267,4 +1515,130 @@ async fn resolve_pane(context: HandlerContext, params: Option<Value>) -> Result<
         "handle": row.handle,
         "terminal": { "handle": row.handle, "worktreeId": row.worktree_id },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn line_spans_keep_trailing_newlines_on_the_line_they_end() {
+        let spans = line_spans(b"one\ntwo\n");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            (spans[0].start, spans[0].end, spans[0].has_newline),
+            (0, 3, true)
+        );
+        assert_eq!(
+            (spans[1].start, spans[1].end, spans[1].has_newline),
+            (4, 7, true)
+        );
+        assert_eq!(span_end(0, spans[1]), 8);
+
+        // A partial last line has no newline of its own.
+        let spans = line_spans(b"one\ntw");
+        assert_eq!(spans.len(), 2);
+        assert!(!spans[1].has_newline);
+        assert_eq!(span_end(0, spans[1]), 6);
+    }
+
+    #[test]
+    fn a_tail_read_returns_the_last_lines() {
+        let page = read_page(b"one\ntwo\nthree\n", 14, None, 2, false);
+        assert_eq!(page.lines, vec!["two", "three"]);
+        assert_eq!(page.next, 14);
+        assert!(page.trailing_newline);
+        assert!(page.limited);
+    }
+
+    #[test]
+    fn a_cursor_read_returns_only_new_output() {
+        let first = read_page(b"one\n", 4, None, 120, false);
+        assert_eq!(first.next, 4);
+        let second = read_page(b"one\ntwo\n", 8, Some(first.next), 120, false);
+        assert_eq!(second.lines, vec!["two"]);
+        assert_eq!(second.next, 8);
+        assert!(second.trailing_newline);
+
+        // A cursor on a line boundary repeats nothing.
+        let nothing = read_page(b"one\ntwo\n", 8, Some(8), 120, false);
+        assert!(nothing.lines.is_empty());
+        assert_eq!(nothing.next, 8);
+    }
+
+    #[test]
+    fn a_cursor_read_resumes_inside_the_line_it_lands_in() {
+        // The caller saw "one\n" and the cursor was taken mid-way through
+        // "partial": only the rest of that line is new.
+        let page = read_page(b"one\npartial\n", 12, Some(5), 120, false);
+        assert_eq!(page.lines, vec!["artial"]);
+        assert_eq!(page.next, 12);
+    }
+
+    #[test]
+    fn a_cursor_older_than_the_ring_is_truncated() {
+        // The ring holds the last 4 bytes, so a cursor at 10 is gone.
+        let page = read_page(b"c\nd\n", 100, Some(10), 120, false);
+        assert!(page.truncated);
+        assert_eq!(page.oldest, 96);
+        assert_eq!(page.lines, vec!["c", "d"]);
+    }
+
+    #[test]
+    fn a_split_codepoint_is_delivered_whole_on_the_next_read() {
+        // A three-byte euro sign written in two halves: the first read holds its
+        // cursor before the incomplete codepoint instead of cutting through it.
+        let first = read_page(b"ab\xe2\x82", 4, None, 120, false);
+        assert_eq!(
+            first.next, 2,
+            "cursor must stop before the partial codepoint"
+        );
+
+        let second = read_page(b"ab\xe2\x82\xac\n", 6, Some(first.next), 120, false);
+        // The cursor resumes inside the line, so only the codepoint from the
+        // held boundary onwards is new.
+        assert_eq!(second.lines, vec!["\u{20ac}"]);
+        assert_eq!(second.next, 6);
+    }
+
+    #[test]
+    fn complete_utf8_len_finds_the_last_boundary() {
+        assert_eq!(complete_utf8_len(b"plain"), 5);
+        assert_eq!(complete_utf8_len(b"plain\n"), 6);
+        assert_eq!(complete_utf8_len(b"a\xe2"), 1);
+        assert_eq!(complete_utf8_len(b"a\xe2\x82"), 1);
+        assert_eq!(complete_utf8_len(b"a\xe2\x82\xac"), 4);
+        // A dangling continuation byte cannot be decoded, so the whole tail is
+        // held back.
+        assert_eq!(complete_utf8_len(b"a\x82"), 1);
+    }
+
+    #[test]
+    fn sanitize_strips_control_sequences() {
+        assert_eq!(sanitize("\u{1b}[31mred\u{1b}[0m"), "red");
+        assert_eq!(sanitize("\u{1b}]0;title\u{7}text"), "text");
+        assert_eq!(sanitize("ab\u{8}c"), "ac");
+        assert_eq!(sanitize("done\r"), "done");
+        assert_eq!(sanitize("keep\tthis"), "keep\tthis");
+    }
+
+    #[test]
+    fn orca_data_paths_are_not_inherited() {
+        let data = Path::new("/srv/orca-rs-data");
+        assert!(points_at_orca_data(
+            OsStr::new("/srv/orca-rs-data/xdg"),
+            data
+        ));
+        assert!(points_at_orca_data(
+            OsStr::new("/home/h/.config/orca"),
+            data
+        ));
+        assert!(points_at_orca_data(
+            OsStr::new("/home/h/.config/orca/cli"),
+            data
+        ));
+        assert!(!points_at_orca_data(OsStr::new("/usr/share/X11"), data));
+    }
 }
