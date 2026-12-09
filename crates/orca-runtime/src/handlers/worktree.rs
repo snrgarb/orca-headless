@@ -139,7 +139,7 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
         let parent_id = if no_parent {
             None
         } else {
-            parent_for(connection, parent_selector, cwd_parent)?
+            parent_for(connection, &repo.id, parent_selector, cwd_parent)?
         };
         PreparedCreate {
             repo_id: repo.id,
@@ -225,19 +225,23 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
     let row = match inserted {
         Ok(row) => row,
         Err(error) => {
-            // Do not leave an orphaned checkout behind when the row cannot be
-            // written; the next retry can then start from a clean state.
-            if !adopted {
-                let _ = git::remove_worktree(repo_path, &prepared.target, true).await;
-            }
-            let store = open_store(&context)?;
-            let connection = store.connection();
-            // Another runtime process may have won the race; its row wins.
-            match worktrees::find_by_name(connection, &prepared.repo_id, &name)
-                .map_err(selectors::store_error)?
-            {
+            // Another runtime process may have written the row first; the
+            // checkout then belongs to that row, so rolling it back would
+            // delete a worktree the store now references.
+            let raced = {
+                let store = open_store(&context)?;
+                raced_row(store.connection(), &id, &target_text)?
+            };
+            match raced {
                 Some(existing) => existing,
-                None => return Err(selectors::store_error(error)),
+                None => {
+                    // No row anywhere: do not leave an orphaned checkout
+                    // behind, so the next retry starts from a clean state.
+                    if !adopted {
+                        let _ = git::remove_worktree(repo_path, &prepared.target, true).await;
+                    }
+                    return Err(selectors::store_error(error));
+                }
             }
         }
     };
@@ -287,12 +291,28 @@ fn existing_for(
     }
 }
 
+/// The row a concurrent create may have inserted between this request's check
+/// and its insert. `Some` means the checkout now belongs to that row and must
+/// not be rolled back; `None` means this request owns it.
+fn raced_row(
+    connection: &Connection,
+    id: &str,
+    path: &str,
+) -> Result<Option<WorktreeRow>, RpcError> {
+    match worktrees::find_by_id(connection, id).map_err(selectors::store_error)? {
+        Some(row) => Ok(Some(row)),
+        None => worktrees::find_by_path(connection, path).map_err(selectors::store_error),
+    }
+}
+
 fn conflict(message: String) -> RpcError {
     RpcError::new(codes::INVALID_ARGUMENT, message)
 }
 
 /// One async mutex per repo, so concurrent creates serialise instead of racing
-/// Git and the store. The map only grows with the number of repos.
+/// Git and the store. The map only grows with the number of repos: it is
+/// bounded by repo count, not by requests, and an entry is a few dozen bytes, so
+/// it is not evicted when a repo is removed.
 fn create_lock(repo_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -333,6 +353,10 @@ async fn remove(context: HandlerContext, params: Option<Value>) -> Result<Value,
         // `git worktree remove` keeps the branch; we never delete it.
         git::remove_worktree(Path::new(&repo_path), Path::new(&row_path), force).await?;
     }
+    // Terminals run with this checkout as their working directory and are
+    // associated with the worktree, so they end with it. A failure here is
+    // logged, not fatal: the checkout is already gone.
+    super::terminal::forget_worktree(&context, &row_id).await;
     let store = open_store(&context)?;
     worktrees::delete(store.connection(), &row_id).map_err(selectors::store_error)?;
     Ok(json!({}))
@@ -464,11 +488,17 @@ fn existing_response(connection: &Connection, row: &WorktreeRow) -> Result<Value
 
 fn parent_for(
     connection: &Connection,
+    repo_id: &str,
     explicit: Option<String>,
     inferred: Option<String>,
 ) -> Result<Option<String>, RpcError> {
     if let Some(selector) = explicit {
-        return Ok(Some(selectors::worktree(connection, &selector, None)?.id));
+        // Prefer a parent in the repo being created in, so a bare name that
+        // exists in two repos resolves to this one. Parentage is not limited
+        // to a repo, though, so fall back to the unscoped lookup.
+        let row = selectors::worktree_scoped(connection, &selector, None, Some(repo_id))
+            .or_else(|_| selectors::worktree(connection, &selector, None))?;
+        return Ok(Some(row.id));
     }
     if let Some(selector) = inferred {
         // The CLI includes this only when it inferred a caller context; a
@@ -592,6 +622,73 @@ mod tests {
         assert_eq!(dir_slug("my project"), "my-project");
         assert_eq!(dir_slug("../../etc"), "etc");
         assert_eq!(dir_slug("..."), "repo");
+    }
+
+    #[test]
+    fn a_parent_selector_prefers_the_creating_repo() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = orca_store::Store::open_in(dir.path()).expect("store");
+        let connection = store.connection();
+        connection
+            .execute_batch(
+                "INSERT INTO repos (id, name, path, kind, created_at) VALUES
+                     ('repo-a', 'a', '/tmp/repo-a', 'git', 1),
+                     ('repo-b', 'b', '/tmp/repo-b', 'git', 1);
+                 INSERT INTO worktrees
+                     (id, repo_id, name, path, branch, identity_key, created_at) VALUES
+                     ('wt-a', 'repo-a', 'feat', '/tmp/repo-a/feat', 'feat', 'k-a', 1),
+                     ('wt-b', 'repo-b', 'feat', '/tmp/repo-b/feat', 'feat', 'k-b', 1);",
+            )
+            .expect("seed");
+
+        // The same name exists in both repos; the creating repo wins.
+        let parent = parent_for(connection, "repo-a", Some("feat".to_owned()), None)
+            .expect("parent")
+            .expect("resolved");
+        assert_eq!(parent, "wt-a");
+
+        // A selector outside the repo still resolves when it is unique.
+        let parent = parent_for(connection, "repo-a", Some("wt-b".to_owned()), None)
+            .expect("parent")
+            .expect("resolved");
+        assert_eq!(parent, "wt-b");
+
+        // Without a scope both repos match, which is an error, not a guess.
+        assert!(parent_for(connection, "repo-c", Some("feat".to_owned()), None).is_err());
+    }
+
+    #[test]
+    fn a_failed_insert_reuses_the_row_another_process_wrote() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = orca_store::Store::open_in(dir.path()).expect("store");
+        let connection = store.connection();
+        connection
+            .execute_batch(
+                "INSERT INTO repos (id, name, path, kind, created_at) VALUES
+                     ('repo-a', 'a', '/tmp/repo-a', 'git', 1);
+                 INSERT INTO worktrees
+                     (id, repo_id, name, path, branch, identity_key, created_at) VALUES
+                     ('wt-by-id', 'repo-a', 'feat', '/tmp/repo-a/feat', 'feat', 'k-id', 1),
+                     ('wt-by-path', 'repo-a', 'other', '/tmp/repo-a/other', 'other', 'k-path', 1);",
+            )
+            .expect("seed");
+
+        // The row with this id already exists: the checkout must be left alone.
+        let raced = raced_row(connection, "wt-by-id", "/tmp/repo-a/feat")
+            .expect("lookup")
+            .expect("row by id");
+        assert_eq!(raced.id, "wt-by-id");
+
+        // A row for the same path under a different id also claims it.
+        let raced = raced_row(connection, "wt-new", "/tmp/repo-a/other")
+            .expect("lookup")
+            .expect("row by path");
+        assert_eq!(raced.id, "wt-by-path");
+
+        // With no row at all the caller owns the checkout and may roll it back.
+        assert!(raced_row(connection, "wt-gone", "/tmp/repo-a/gone")
+            .expect("lookup")
+            .is_none());
     }
 
     #[test]

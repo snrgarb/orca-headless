@@ -421,7 +421,7 @@ mod tests {
 
         send(
             &mut writer,
-            &json!({"id": "u1", "authToken": "secret", "method": "terminal.create"}),
+            &json!({"id": "u1", "authToken": "secret", "method": "terminal.split"}),
         )
         .await;
         let reply = read_value(&mut reader).await.expect("error reply");

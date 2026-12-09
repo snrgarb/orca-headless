@@ -24,6 +24,11 @@ Frames are newline-delimited, but a line never grows without bound:
 | daemon, after `hello` | 4 MiB | `write` carries base64 PTY input (~3 MiB per write) |
 | client | 16 MiB scrollback base64-expanded + 64 KiB | a `snapshot` of the largest allowed scrollback |
 
+The client's cap is `MAX_DAEMON_FRAME_BYTES` (`MAX_SCROLLBACK_BYTES / 3 * 4 +
+64 KiB`, about 22 MiB): base64 turns the 16 MiB scrollback limit into ~21.3 MiB,
+so the cap must be generous enough to carry the largest legal snapshot in one
+line, and no larger, so a buggy daemon cannot make the runtime buffer more.
+
 A reader that hits its cap stops buffering. The daemon answers `bad_request`
 when it can and closes the connection; the daemon itself keeps serving other
 clients. The client drops a connection that sends an oversized frame, failing
@@ -61,6 +66,7 @@ PTY bytes are base64 in `data`. Methods:
 | `reap` | `pty_id` | `{ok: true}` (kill if needed, drop the record) |
 | `list` | — | `{ptys: [{pty_id, pid, cols, rows, exited, exit_status}]}` |
 | `snapshot` | `pty_id` | `{pty_id, data, cursor, exited, exit_status}` |
+| `shutdown` | — | `{ok: true}` (ends every PTY, then exits like SIGTERM) |
 
 Events pushed on the same socket:
 

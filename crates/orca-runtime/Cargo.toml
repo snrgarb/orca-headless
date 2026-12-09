@@ -15,6 +15,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
 orca-proto = { path = "../orca-proto" }
+orca-ptyd = { path = "../orca-ptyd" }
 orca-store = { path = "../orca-store" }
 salsa20.workspace = true
 serde.workspace = true

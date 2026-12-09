@@ -145,6 +145,8 @@ struct Daemon {
     ptys: Mutex<PtyTable>,
     token: String,
     scrollback_bytes: usize,
+    /// Woken by the `shutdown` request (the runtime's daemon restart).
+    shutdown: tokio::sync::Notify,
 }
 
 impl Daemon {
@@ -198,6 +200,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         scrollback_bytes: config
             .scrollback_bytes
             .clamp(1, crate::MAX_SCROLLBACK_BYTES),
+        shutdown: tokio::sync::Notify::new(),
     });
 
     tracing::info!(socket = %socket.display(), pid = std::process::id(), "orca-ptyd listening");
@@ -211,6 +214,10 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         tokio::select! {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
+            // `shutdown` is the runtime's `terminalDaemon.restartSevered`: it
+            // ends every PTY, exactly like SIGTERM, but without needing the
+            // daemon's pid or a signal.
+            _ = daemon.shutdown.notified() => break,
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
@@ -457,6 +464,13 @@ async fn dispatch(
             to_value(Ack { ok: true })
         }
         "reap" => reap(daemon, &params).await,
+        "shutdown" => {
+            // The reply goes out on this connection; the accept loop then ends
+            // every PTY and removes the socket, so the next runtime client
+            // spawns a fresh daemon.
+            daemon.shutdown.notify_one();
+            to_value(Ack { ok: true })
+        }
         other => Err(ErrorBody::new(
             codes::METHOD_NOT_FOUND,
             format!("unknown method {other}"),
@@ -563,15 +577,19 @@ fn attach(
                     // The client is too slow to keep up. Drop this subscription
                     // rather than buffer without bound; once the queue drains,
                     // tell the client where continuity broke so it can
-                    // re-attach and take a fresh snapshot.
+                    // re-attach and take a fresh snapshot. The cursor is the
+                    // start of the frame that was dropped, which is also the end
+                    // of everything this connection was actually handed —
+                    // `delivered` has already moved past it.
                     tracing::warn!(
                         pty = %subscribed_id,
                         "client output queue full; dropping the subscription"
                     );
+                    let cursor = gap_cursor(&event, delivered);
                     let gap = EventFrame::Gap {
                         pty_id: subscribed_id.clone(),
                         skipped: 0,
-                        cursor: delivered,
+                        cursor,
                     };
                     if let Ok(line) = serde_json::to_string(&gap) {
                         let _ = out.send(line).await;
@@ -586,6 +604,16 @@ fn attach(
         previous.abort();
     }
     to_value(result)
+}
+
+/// The cursor to report when a frame could not be queued: the start of the
+/// dropped frame, which is also the end of everything the client was actually
+/// sent. Non-output frames do not advance the cursor.
+fn gap_cursor(event: &EventFrame, delivered: u64) -> u64 {
+    match event {
+        EventFrame::Output { offset, .. } => *offset,
+        _ => delivered,
+    }
 }
 
 /// Send one event frame, reporting whether the queue accepted it.
@@ -671,34 +699,54 @@ fn acquire_lock(dir: &Path) -> Result<Flock<File>> {
     }
 }
 
-/// Load the token, creating it with mode 0600 on first use.
+/// Load the token, creating or repairing it with mode 0600.
+///
+/// Only the daemon holding the data-directory lock calls this, so a short or
+/// empty file is a leftover from a crash during creation rather than another
+/// process's token: it is regenerated instead of being rejected forever. Writes
+/// go to a temporary file that is renamed into place, so a crash can never leave
+/// a partially written token behind again.
 fn load_or_create_token(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
         Ok(text) => {
             let token = text.trim().to_string();
-            if token.len() < 32 {
-                bail!("token file {} is too short", path.display());
+            if token.len() >= 32 {
+                return Ok(token);
             }
-            Ok(token)
+            tracing::warn!(
+                token_bytes = token.len(),
+                "orca-ptyd token file is too short; regenerating it"
+            );
+            write_token(path)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut bytes = [0u8; TOKEN_BYTES];
-            getrandom::fill(&mut bytes).context("gather entropy for the daemon token")?;
-            let token = hex(&bytes);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .with_context(|| format!("create {}", path.display()))?;
-            file.write_all(token.as_bytes())
-                .with_context(|| format!("write {}", path.display()))?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("restrict {}", path.display()))?;
-            Ok(token)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => write_token(path),
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
+}
+
+/// Write a fresh token through a temporary file and rename it into place.
+fn write_token(path: &Path) -> Result<String> {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes).context("gather entropy for the daemon token")?;
+    let token = hex(&bytes);
+    let temporary = path.with_extension("tmp");
+    let _ = fs::remove_file(&temporary);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .with_context(|| format!("create {}", temporary.display()))?;
+    file.write_all(token.as_bytes())
+        .with_context(|| format!("write {}", temporary.display()))?;
+    file.sync_all()
+        .with_context(|| format!("flush {}", temporary.display()))?;
+    drop(file);
+    fs::rename(&temporary, path)
+        .with_context(|| format!("rename {} to {}", temporary.display(), path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restrict {}", path.display()))?;
+    Ok(token)
 }
 
 /// Whether something is listening on `socket` right now.
@@ -736,7 +784,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_or_create_token, token_matches};
+    use super::{gap_cursor, load_or_create_token, token_matches};
+    use crate::protocol::EventFrame;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -760,5 +809,45 @@ mod tests {
         assert!(!token_matches("abd", "abc"));
         assert!(!token_matches("abc", "abcd"));
         assert!(!token_matches("", "abc"));
+    }
+
+    #[test]
+    fn a_short_token_is_regenerated_and_persisted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("token");
+        // A crash between creating the file and writing the token used to
+        // leave this behind and be rejected forever.
+        std::fs::write(&path, "abc").expect("short token");
+        let token = load_or_create_token(&path).expect("regenerate token");
+        assert_eq!(token.len(), 64);
+        assert_ne!(token, "abc");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read token"),
+            token,
+            "the repaired token must be the one that was returned"
+        );
+        assert_eq!(load_or_create_token(&path).expect("reload"), token);
+    }
+
+    #[test]
+    fn a_dropped_output_frame_reports_its_own_offset() {
+        let output = EventFrame::Output {
+            pty_id: "pty-1".to_string(),
+            offset: 120,
+            data: String::new(),
+        };
+        // `delivered` moved past the frame already; the gap must point at the
+        // start of the frame that was dropped, not at its end.
+        assert_eq!(gap_cursor(&output, 140), 120);
+
+        let exit = EventFrame::Exit {
+            pty_id: "pty-1".to_string(),
+            status: crate::protocol::ExitStatus {
+                code: Some(0),
+                signal: None,
+                success: true,
+            },
+        };
+        assert_eq!(gap_cursor(&exit, 140), 140);
     }
 }

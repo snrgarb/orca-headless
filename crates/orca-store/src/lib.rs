@@ -15,6 +15,7 @@ use rusqlite::Connection;
 pub use rusqlite;
 
 pub mod repos;
+pub mod terminals;
 pub mod worktrees;
 
 /// Name of the database file inside the runtime's data directory.
@@ -74,6 +75,26 @@ pub const MIGRATIONS: &[Migration] = &[
 
               CREATE INDEX worktrees_repo ON worktrees(repo_id);
               CREATE INDEX worktrees_parent ON worktrees(parent_worktree_id);",
+    },
+    Migration {
+        version: 3,
+        name: "0003_terminals",
+        sql: "CREATE TABLE terminals (
+                  handle      TEXT PRIMARY KEY,
+                  worktree_id TEXT REFERENCES worktrees(id) ON DELETE SET NULL,
+                  pane_key    TEXT NOT NULL,
+                  title       TEXT,
+                  pane_title  TEXT,
+                  pty_id      TEXT,
+                  child_pid   INTEGER,
+                  status      TEXT NOT NULL,
+                  exit_code   INTEGER,
+                  exit_signal INTEGER,
+                  created_at  INTEGER NOT NULL,
+                  updated_at  INTEGER NOT NULL
+              ) STRICT;
+
+              CREATE INDEX terminals_worktree ON terminals(worktree_id);",
     },
 ];
 
@@ -153,15 +174,15 @@ mod tests {
     fn open_applies_the_initial_migration_once() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let store = Store::open_in(dir.path())?;
-        assert_eq!(store.schema_version()?, 2);
+        assert_eq!(store.schema_version()?, 3);
         assert!(store.path().is_file());
 
         // A second open is a no-op, not a re-run.
         drop(store);
         let reopened = Store::open_in(dir.path())?;
-        assert_eq!(reopened.schema_version()?, 2);
+        assert_eq!(reopened.schema_version()?, 3);
 
-        for table in ["runtime_meta", "repos", "worktrees"] {
+        for table in ["runtime_meta", "repos", "worktrees", "terminals"] {
             let name: String = reopened.connection().query_row(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
                 [table],
@@ -192,7 +213,7 @@ mod tests {
             .collect();
         for handle in handles {
             let version = handle.join().expect("thread joined").expect("open store");
-            assert_eq!(version.expect("schema version"), 2);
+            assert_eq!(version.expect("schema version"), 3);
         }
     }
 }

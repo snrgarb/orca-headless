@@ -454,6 +454,16 @@ impl Client {
         })
     }
 
+    /// Ask the daemon to end every PTY and exit.
+    ///
+    /// The daemon acknowledges first, then tears its PTYs down like SIGTERM.
+    /// A connection that closes instead of replying still means the daemon is
+    /// going away, so callers treat a failure here as "asked and gone".
+    pub async fn shutdown(&self) -> Result<()> {
+        self.request("shutdown", json!({})).await?;
+        Ok(())
+    }
+
     /// Stop the event stream for a PTY; the PTY keeps running.
     pub async fn detach(&self, pty_id: &str) -> Result<()> {
         self.request(

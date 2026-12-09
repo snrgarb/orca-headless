@@ -216,9 +216,12 @@ impl Pty {
         if self.has_exited() {
             bail!("PTY {} has exited", self.id);
         }
+        // One deadline per call, taken before the lock: a write that has to
+        // wait behind other writers must not get a fresh five seconds for each
+        // one of them in turn.
+        let deadline = Instant::now() + WRITE_TIMEOUT;
         let mut master = lock(&self.master);
         let mut remaining = data;
-        let deadline = Instant::now() + WRITE_TIMEOUT;
         while !remaining.is_empty() {
             match master.write(remaining) {
                 Ok(0) => bail!("PTY {} closed for writing", self.id),
@@ -489,8 +492,9 @@ fn exit_status_from(status: &std::process::ExitStatus) -> ExitStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pty, PtySpec};
+    use super::{lock, Pty, PtySpec, WRITE_TIMEOUT};
     use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
 
     fn shell(script: &str) -> PtySpec {
         let mut spec = PtySpec::new(vec!["sh".to_string(), "-c".to_string(), script.to_string()]);
@@ -532,5 +536,32 @@ mod tests {
         let status = pty.exit_status().expect("exit status");
         assert_eq!(status.signal, Some(libc::SIGKILL));
         assert_eq!(pty.info().pid, pty.pid());
+    }
+
+    #[test]
+    fn a_queued_write_uses_one_deadline_taken_at_entry() {
+        // A child that never reads its stdin fills the PTY input buffer, so a
+        // large write has to wait and then give up.
+        let pty = Pty::spawn("p-write".into(), shell("sleep 30")).expect("spawn");
+        std::thread::sleep(Duration::from_millis(100));
+        // Hold the master first, as another writer would: the queued write must
+        // not get a fresh five seconds after it finally acquires the lock.
+        let held = lock(&pty.master);
+        let writer_pty = std::sync::Arc::clone(&pty);
+        let writer = std::thread::spawn(move || {
+            let start = Instant::now();
+            let payload = vec![b'x'; 1 << 20];
+            let result = writer_pty.write(&payload);
+            (start.elapsed(), result)
+        });
+        std::thread::sleep(WRITE_TIMEOUT + Duration::from_millis(300));
+        drop(held);
+        let (elapsed, result) = writer.join().expect("writer thread");
+        assert!(result.is_err(), "a full PTY must refuse the write");
+        assert!(
+            elapsed < WRITE_TIMEOUT + Duration::from_secs(2),
+            "the deadline must count from entry, not from the lock: {elapsed:?}"
+        );
+        pty.signal(None).expect("kill");
     }
 }

@@ -534,6 +534,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hkdf",
  "orca-proto",
+ "orca-ptyd",
  "orca-store",
  "salsa20",
  "serde",

@@ -302,6 +302,15 @@ what they promise, but a missing string cannot be detected from the CLI alone.
   `git-bash`, `powershell`, `powershell.exe`, `pwsh`, `pwsh.exe`, `wsl`,
   `wsl.exe`. Anything else is an `invalid_argument` before any RPC.
 
+This build registers the whole `terminal.*` family and both
+`terminalDaemon.*` methods, yet advertises **no** optional capability string:
+`--shell` is refused before a request is sent by the missing
+`terminal.create-shell-selection.v1`; `terminal.send` answers
+`{send:{accepted:true,…}}` without a receipt, and the CLI synthesises its
+`old-host` receipt; split/focus stay `method_not_found`, with no
+`terminal.split-retry.v1`. A name only appears here once the corresponding
+behaviour is implemented and tested.
+
 The CLI bundle knows 124 dotted `.vN` strings; orcad declares 430. The CLI set is
 a strict subset, so the 306 server-only names never appear in a CLI gate. See
 [`capabilities.md`](./capabilities.md) for the full list.
@@ -444,6 +453,22 @@ Most orchestration commands first call `worktree.list`, `folderWorkspace.list`
 `terminal.resolveActive` and `status.get`. Only the **target** request is stored;
 the rest are canned responses in `fixtures/*/\*.response.json` and replayed by the
 stub.
+
+### OR-04 departures (terminal family)
+
+| Area | This runtime | Why, and what the CLI sees |
+|---|---|---|
+| `terminal.create --shell` | `invalid_argument`, no shell selection | No `terminal.create-shell-selection.v1` is advertised, so the stock CLI refuses the flag itself; a raw caller gets a clear error instead of a silently different shell. The login `$SHELL`, else `/bin/sh`, is used. |
+| `create.shell`/`focus`/`presentation`/`keepOpen`/`rendererBacked`/`activate` | accepted and ignored | Headless hosts have no panes, focus or presentation; the handle is the terminal. |
+| `terminal.split`, `terminal.focus` | `method_not_found` | There are no panes to split or focus to move, and faking them would leave the CLI waiting on a UI that does not exist. |
+| `terminal.send` receipt | `{send:{accepted:true,handle,bytesWritten}}`, no `prompt` | `terminal.prompt-delivery.v1` is not advertised; the CLI prints its own `old-host` warning and never retries a send on our word. |
+| `terminal.wait --for tui-idle` | `invalid_argument` naming the mode as unsupported | Idle detection needs the TUI renderer, which headless does not have. `--for exit` is fully supported and streams keepalives while it waits. |
+| `terminal.read` cursors | the PTY's **byte** offset | The daemon's scrollback is a byte ring; deriving cursors from lines would repeat or skip bytes when the ring truncates. `oldestCursor`/`latestCursor` bound the retained range and `truncated` says the cursor fell off it. |
+| `terminal.read --screen` | `source: "screen-unavailable"`, returns the stream tail | There is no terminal emulator, so a screen read is impossible; the result says so rather than pretending a screen was captured. |
+| `ORCA_WORKSPACE_ID` | set to the worktree id | This model has repos and worktrees, not the desktop's workspaces; a CLI run inside the terminal resolves `current`/`active` from `ORCA_WORKTREE_ID` and the cwd. `ORCA_USER_DATA_PATH` always names this runtime's data dir, never the live one. |
+| `terminal.stop` | kills each terminal's shell and marks the row `exited`, keeping scrollback | Stop means stop the process, not forget the terminal; `closeAll` deletes the records. A foreground grandchild can outlive the killed shell until its job ends. |
+| `terminalDaemon.severedStatus` | `severed` only when `/proc/<pid>/exe` ends in `(deleted)`; `daemon` verdict `live`/`exited` | This is the actual severed condition on Linux; a daemon that cannot be read is reported as exited, not guessed. |
+| `terminalDaemon.restartSevered` | ends every PTY through the daemon's `shutdown`; only the pid that was shown may be ended | A stale request naming another pid answers `{reason:"replaced"}` and never kills the live daemon. `{reason:"not-severed"}` when the files are intact. |
 
 ### Other 1.4.279 behaviour worth knowing
 
