@@ -1159,6 +1159,47 @@ async fn a_ticket_can_be_exchanged_over_websocket_exactly_once() {
     task.abort();
 }
 
+/// A revalidation tick that lands while the exchange waits on its registry
+/// write must not abort the exchange: the write commits on a blocking thread,
+/// so dropping the reply would leave a registered device behind a 4001. The
+/// success receipt is delivered, then the spent session is closed.
+#[tokio::test]
+async fn an_exchange_reply_survives_the_revalidation_tick() {
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let device_id = ticket.device_id.clone();
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data_and_reauth(
+        auth,
+        dir.path(),
+        Duration::from_millis(1),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("handshake with the ticket");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    let token = "lasting-token-0001-abcdefghijklmnop";
+    let request = json!({
+        "id": "exchange",
+        "method": "pairing.exchangeTicket",
+        "params": {"deviceToken": token},
+    });
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
+    // The 1 ms revalidation interval fires while the ticket is being consumed.
+    let reply = client.read_reply().await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["exchanged"], true, "{reply}");
+    // The committed write is visible even though the session ends right after.
+    assert_eq!(
+        registry.verify_token(token).as_deref(),
+        Some(device_id.as_str())
+    );
+    task.abort();
+}
+
 /// Ten failed authentications inside one minute block the source before the
 /// next hello is read, so guessing costs the server nothing after the budget.
 #[tokio::test]

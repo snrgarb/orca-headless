@@ -888,6 +888,10 @@ async fn dispatch(
                 shared.reauth_interval,
             );
             reauth.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // Set when a revalidation tick fails while a ticket exchange runs.
+            // The exchange is allowed to finish so its registry write and its
+            // reply stay atomic; the session is closed right after the reply.
+            let mut reauth_failed = false;
             loop {
                 tokio::select! {
                     joined = &mut task => {
@@ -907,18 +911,32 @@ async fn dispatch(
                         {
                             shared.auth_limits.record_failure(peer_ip);
                         }
+                        if reauth_failed && result.is_err() {
+                            // The exchange's own locked read refused a spent or
+                            // revoked ticket. Nothing was registered, so do not
+                            // answer on the dead session.
+                            return close_credential_expired(socket, shared.write_timeout).await;
+                        }
                         let reply = match result {
                             Ok(result) => Response::success(request.id, result, &shared.info.runtime_id),
                             Err(error) => Response::failure(request.id, error, &shared.info.runtime_id),
                         };
-                        return send_sealed_text(
+                        send_sealed_text(
                             socket,
                             keys,
                             outbound,
                             &reply.to_line(),
                             shared.write_timeout,
                         )
-                        .await;
+                        .await?;
+                        if reauth_failed {
+                            // The reply above carries the committed exchange
+                            // result; the old ticket is spent, so the session
+                            // ends now and the client reconnects with the new
+                            // token.
+                            return close_credential_expired(socket, shared.write_timeout).await;
+                        }
+                        return Ok(());
                     }
                     _ = ticker.tick() => {
                         let keepalive = keepalive_frame().to_string();
@@ -933,8 +951,21 @@ async fn dispatch(
                     }
                     _ = reauth.tick() => {
                         if !revalidate_session(shared, keys, session).await {
-                            // Cancel the in-flight handler: its result must not
-                            // be sent on a session whose credential is gone.
+                            // A ticket exchange commits its registry write on a
+                            // blocking thread under the registry lock, so
+                            // aborting here could drop the reply after the
+                            // device is already registered: the client would
+                            // cache a lasting token while being told 4001.
+                            // Let the exchange finish and answer; the session is
+                            // closed right after its reply (or immediately when
+                            // its own locked read refused the ticket).
+                            if method == "pairing.exchangeTicket" {
+                                reauth_failed = true;
+                                continue;
+                            }
+                            // Cancel any other in-flight handler: its result
+                            // must not be sent on a session whose credential is
+                            // gone.
                             task.abort();
                             return close_credential_expired(socket, shared.write_timeout).await;
                         }
