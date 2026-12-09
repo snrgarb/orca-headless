@@ -1,0 +1,11 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.taskUpdate",
+  "orchestrationContractVersion": 1,
+  "orchestrationRequestId": "<uuid>",
+  "params": {
+    "id": "tk1",
+    "status": "completed"
+  }
+}

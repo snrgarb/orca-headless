@@ -1,0 +1,8 @@
+{
+  "id": "<id>",
+  "method": "worktree.resolveCallerParent",
+  "params": {
+    "cwdParentWorktree": null,
+    "parentWorktree": "id:w1"
+  }
+}

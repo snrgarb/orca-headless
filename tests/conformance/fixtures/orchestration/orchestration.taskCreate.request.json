@@ -1,0 +1,10 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.taskCreate",
+  "orchestrationContractVersion": 1,
+  "orchestrationRequestId": "<uuid>",
+  "params": {
+    "spec": "spec"
+  }
+}

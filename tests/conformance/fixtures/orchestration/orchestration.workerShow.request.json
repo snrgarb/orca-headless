@@ -1,0 +1,9 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.workerShow",
+  "orchestrationContractVersion": 1,
+  "params": {
+    "dispatch": "d1"
+  }
+}

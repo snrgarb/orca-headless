@@ -1,0 +1,10 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.workerList",
+  "orchestrationContractVersion": 1,
+  "params": {
+    "paginate": true,
+    "run": "run1"
+  }
+}

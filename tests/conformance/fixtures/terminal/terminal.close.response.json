@@ -1,0 +1,9 @@
+{
+  "result": {
+    "close": {
+      "closeMode": "terminal",
+      "handle": "t1",
+      "ptyKilled": true
+    }
+  }
+}

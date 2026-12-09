@@ -1,0 +1,13 @@
+{
+  "id": "<id>",
+  "method": "agent.launch",
+  "params": {
+    "agent": "claude",
+    "launchSource": "cli",
+    "presentation": "background",
+    "target": {
+      "kind": "existing",
+      "worktree": "id:w1"
+    }
+  }
+}

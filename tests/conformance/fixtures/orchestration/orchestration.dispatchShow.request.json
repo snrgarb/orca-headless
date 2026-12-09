@@ -1,0 +1,10 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.dispatchShow",
+  "orchestrationContractVersion": 1,
+  "params": {
+    "devMode": false,
+    "task": "tk1"
+  }
+}

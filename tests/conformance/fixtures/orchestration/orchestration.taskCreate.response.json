@@ -1,0 +1,9 @@
+{
+  "result": {
+    "task": {
+      "id": "tk1",
+      "spec": "spec",
+      "status": "pending"
+    }
+  }
+}

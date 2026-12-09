@@ -1,0 +1,7 @@
+{
+  "id": "<id>",
+  "method": "terminal.resolveIdentity",
+  "params": {
+    "terminal": "t1"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "id": "<id>",
+  "method": "agent.show",
+  "params": {
+    "id": "a1"
+  }
+}

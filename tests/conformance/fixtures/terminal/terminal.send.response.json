@@ -1,0 +1,18 @@
+{
+  "result": {
+    "send": {
+      "accepted": true,
+      "prompt": {
+        "baselineWorkingSequence": 0,
+        "generation": 0,
+        "observation": "supported",
+        "processIncarnation": "pi1",
+        "provider": "claude",
+        "requestId": "req1",
+        "stages": [
+          "input_accepted"
+        ]
+      }
+    }
+  }
+}

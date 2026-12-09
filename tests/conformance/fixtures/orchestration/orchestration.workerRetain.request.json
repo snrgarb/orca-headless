@@ -1,0 +1,10 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.workerRetain",
+  "orchestrationContractVersion": 1,
+  "orchestrationRequestId": "<uuid>",
+  "params": {
+    "dispatch": "d1"
+  }
+}

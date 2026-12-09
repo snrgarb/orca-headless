@@ -1,0 +1,8 @@
+{
+  "id": "<id>",
+  "method": "agentSession.rename",
+  "params": {
+    "name": "n",
+    "sessionId": "s1"
+  }
+}

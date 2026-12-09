@@ -1,0 +1,14 @@
+{
+  "id": "<id>",
+  "method": "agent.launchReplay",
+  "params": {
+    "agent": "claude",
+    "launchSource": "cli",
+    "operationId": "<operationId>",
+    "presentation": "background",
+    "target": {
+      "kind": "existing",
+      "worktree": "id:w1"
+    }
+  }
+}

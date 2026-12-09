@@ -1,0 +1,7 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.gateList",
+  "orchestrationContractVersion": 1,
+  "params": {}
+}

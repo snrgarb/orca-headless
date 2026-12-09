@@ -1,0 +1,8 @@
+{
+  "id": "<id>",
+  "method": "worktree.show",
+  "params": {
+    "matchFolderWorkspaces": true,
+    "worktree": "w1"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "result": {
+    "appVersion": "1.4.279",
+    "capabilities": [
+      "agent.launch.v2",
+      "agent.launch.local-presentation.v1",
+      "agent.launch.prompt-carry.v1",
+      "agent.launch.replay-required.v1",
+      "agent.launch.surface.v1",
+      "orchestration.ask-returns-at-once.v1",
+      "orchestration.client-agent-asks.v1",
+      "orchestration.contract.v1",
+      "orchestration.peer-mail.v1",
+      "orchestration.retained-run-bindings.v1",
+      "orchestration.replay-only-retry.v1",
+      "orchestration.worker-launch-preferences.v1",
+      "orchestration.worker-start-implicit-run.v1",
+      "terminal.program-status.v1",
+      "terminal.prompt-delivery.v1"
+    ],
+    "graphStatus": "ready",
+    "machineName": "conformance-host",
+    "minCompatibleRuntimeClientVersion": 2,
+    "runtimeProtocolVersion": 3
+  }
+}

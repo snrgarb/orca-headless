@@ -1,0 +1,9 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.inbox",
+  "orchestrationContractVersion": 1,
+  "params": {
+    "terminal": "t1"
+  }
+}

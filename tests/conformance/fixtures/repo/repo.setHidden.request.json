@@ -1,0 +1,8 @@
+{
+  "id": "<id>",
+  "method": "repo.setHidden",
+  "params": {
+    "hidden": true,
+    "repo": "r1"
+  }
+}

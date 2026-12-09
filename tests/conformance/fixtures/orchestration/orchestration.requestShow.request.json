@@ -1,0 +1,9 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.requestShow",
+  "orchestrationContractVersion": 1,
+  "params": {
+    "request": "req1"
+  }
+}

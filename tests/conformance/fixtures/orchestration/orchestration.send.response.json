@@ -1,0 +1,9 @@
+{
+  "result": {
+    "delivery": "sent",
+    "message": {
+      "id": "m1"
+    },
+    "state": "ready"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "compatibilityInvocationId": "<uuid>",
+  "id": "<id>",
+  "method": "orchestration.ask",
+  "orchestrationContractVersion": 1,
+  "orchestrationRequestId": "<uuid>",
+  "params": {
+    "compatibilityCliCommand": "orca-ide",
+    "question": "q",
+    "wait": false
+  }
+}
