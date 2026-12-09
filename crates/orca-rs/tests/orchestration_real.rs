@@ -127,6 +127,13 @@ cli() {
     ORCA_TERMINAL_HANDLE="$ORCA_TERMINAL_HANDLE" @NODE@ @JS@ "$@"
 }
 
+# Report a hook the way the managed hook script does, so the runtime sees the
+# agent's status change (for example a turn that ended without worker_done).
+hook() {
+  [ -n "${ORCA_AGENT_HOOK_SCRIPT:-}" ] || return 0
+  printf '%s' "$1" | "$ORCA_AGENT_HOOK_SCRIPT" claude >/dev/null 2>&1 || :
+}
+
 send_done() {
   cli orchestration send --from "$ORCA_TERMINAL_HANDLE" --type worker_done \
     --subject "done" --body "did it. found it. nothing left." \
@@ -136,6 +143,15 @@ send_done() {
 mode=@MODE@
 if [ "$mode" = "done" ]; then send_done; fi
 if [ "$mode" = "exit" ]; then exit 0; fi
+if [ "$mode" = "idle" ]; then
+  hook '{"hook_event_name":"Stop"}'
+  sleep 120
+fi
+if [ "$mode" = "ask-idle" ]; then
+  cli orchestration ask --from "$ORCA_TERMINAL_HANDLE" --question "Which branch?" --json
+  hook '{"hook_event_name":"Stop"}'
+  sleep 120
+fi
 if [ "$mode" = "ask" ]; then
   cli orchestration ask --from "$ORCA_TERMINAL_HANDLE" --question "Which branch?" --json
   n=0
@@ -247,6 +263,28 @@ fn orca(harness: &Harness, args: &[&str]) -> Result<Value> {
         );
     }
     Ok(envelope["result"].clone())
+}
+
+/// Run the CLI expecting a structured failure and return its error code.
+fn orca_error(harness: &Harness, args: &[&str]) -> Result<String> {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let output = harness.run_cli(&args)?;
+    let envelope = output.json().unwrap_or_else(|error| {
+        panic!(
+            "orca {args:?} printed no JSON envelope ({error}); stdout: {} stderr: {}",
+            output.stdout, output.stderr
+        )
+    });
+    if envelope["ok"] == true {
+        bail!(
+            "orca {args:?} unexpectedly succeeded: {}",
+            envelope["result"]
+        );
+    }
+    Ok(envelope["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
 }
 
 fn string_at<'a>(value: &'a Value, pointer: &str) -> Result<&'a str> {
@@ -405,6 +443,9 @@ fn tc09_worker_start_done_check_and_release() -> Result<()> {
         ],
     )?;
     assert_eq!(started["state"], "ready", "{started}");
+    // A worker in a worktree it just created stays open for the user, which is
+    // how the stock CLI decides to retain this Dispatch.
+    assert_eq!(started["keptOpen"], true, "{started}");
     let dispatch = string_at(&started, "/dispatchId")?.to_owned();
 
     // The worker sends worker_done from inside its terminal. The CLI verifies
@@ -698,8 +739,687 @@ fn tc09c_a_worker_that_exits_without_reporting_is_escalated() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// TC-09d: a replay-safe retry
+// TC-09e: an idle worker is reported, never settled
 // ---------------------------------------------------------------------------
+
+/// Whether a mailbox message is about a Dispatch, string or structured payload.
+fn message_mentions(message: &Value, dispatch: &str) -> bool {
+    message["payload"]
+        .as_str()
+        .is_some_and(|payload| payload.contains(dispatch))
+        || message["payload"]["dispatchId"].as_str() == Some(dispatch)
+}
+
+/// Count the escalations a Dispatch has caused, reading the coordinator box.
+fn escalations_for(harness: &Harness, fixture: &Fixture, dispatch: &str) -> Result<usize> {
+    let checked = orca(
+        harness,
+        &[
+            "orchestration",
+            "check",
+            "--terminal",
+            &fixture.coordinator,
+            "--peek",
+            "--json",
+        ],
+    )?;
+    Ok(checked["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| {
+                    message["type"] == "escalation" && message_mentions(message, dispatch)
+                })
+                .count()
+        })
+        .unwrap_or(0))
+}
+
+#[test]
+fn tc09e_an_idle_worker_is_reported_but_left_running() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "idle")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "watch an idle worker")?;
+    let task = task_create(&harness, &fixture, "Go idle without reporting.", "Idle")?;
+    let started = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-start",
+            "--task",
+            &task,
+            "--agent",
+            "claude",
+            "--worktree",
+            &format!("id:{}", fixture.worktree_id),
+            "--from",
+            &fixture.coordinator,
+            "--timeout-ms",
+            "30000",
+            "--json",
+        ],
+    )?;
+    let dispatch = string_at(&started, "/dispatchId")?.to_owned();
+
+    // The coordinator is told, once.
+    wait_until(Duration::from_secs(20), || {
+        Ok((escalations_for(&harness, &fixture, &dispatch)? == 1).then_some(Value::Null))
+    })?;
+
+    // The turn ended; the process did not. Nothing is settled.
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    assert_eq!(shown["state"], "running", "{shown}");
+    assert_eq!(task_status(&harness, &fixture, &task)?, "dispatched");
+
+    // A later idle turn is not reported again until someone writes to it.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(escalations_for(&harness, &fixture, &dispatch)?, 1);
+    Ok(())
+}
+
+#[test]
+fn tc09e_a_worker_waiting_on_its_question_is_not_escalated() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "ask-idle")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "wait on a question")?;
+    let task = task_create(&harness, &fixture, "Ask, then go quiet.", "Waiting")?;
+    let started = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-start",
+            "--task",
+            &task,
+            "--agent",
+            "claude",
+            "--worktree",
+            &format!("id:{}", fixture.worktree_id),
+            "--from",
+            &fixture.coordinator,
+            "--timeout-ms",
+            "30000",
+            "--json",
+        ],
+    )?;
+    let dispatch = string_at(&started, "/dispatchId")?.to_owned();
+
+    // Wait until the question lands, so the idle turn that follows is the one
+    // the monitor must leave alone.
+    wait_until(Duration::from_secs(20), || {
+        let checked = orca(
+            &harness,
+            &[
+                "orchestration",
+                "check",
+                "--terminal",
+                &fixture.coordinator,
+                "--peek",
+                "--json",
+            ],
+        )?;
+        let asked = checked["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|message| message["type"] == "question"));
+        Ok(asked.then_some(checked))
+    })?;
+    std::thread::sleep(Duration::from_secs(5));
+    // The Stop hook landed: the worker really is idle, waiting on its answer.
+    let agents = raw(&harness, "agent.list", json!({}), contract())?
+        .map_err(|error| anyhow::anyhow!("agent.list failed: {error}"))?;
+    assert!(
+        agents["agents"].as_array().is_some_and(
+            |agents| !agents.is_empty() && agents.iter().all(|agent| agent["state"] == "idle")
+        ),
+        "{agents}"
+    );
+    assert_eq!(escalations_for(&harness, &fixture, &dispatch)?, 0);
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    assert_eq!(shown["state"], "running", "{shown}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TC-09f: worker_done is bound to its assignee, and a replay writes nothing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tc09f_worker_done_is_bound_to_the_assignee_and_replayed_without_writes() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "sleep")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "verify a report")?;
+    let task = task_create(
+        &harness,
+        &fixture,
+        "Report from the right terminal.",
+        "Report",
+    )?;
+    let started = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-start",
+            "--task",
+            &task,
+            "--agent",
+            "claude",
+            "--worktree",
+            &format!("id:{}", fixture.worktree_id),
+            "--from",
+            &fixture.coordinator,
+            "--timeout-ms",
+            "30000",
+            "--json",
+        ],
+    )?;
+    let dispatch = string_at(&started, "/dispatchId")?.to_owned();
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    let handle = string_at(&shown, "/terminal")?.to_owned();
+
+    let report = json!({ "taskId": task, "dispatchId": dispatch, "outcome": "succeeded" });
+    let send = |from: &str, extra: Value| -> Result<Value> {
+        let mut params = json!({ "from": from, "type": "worker_done", "payload": report });
+        if let Value::Object(extra) = extra {
+            for (key, value) in extra {
+                params[key] = value;
+            }
+        }
+        raw(&harness, "orchestration.send", params, contract())?
+            .map_err(|error| anyhow::anyhow!("send failed: {error}"))
+    };
+
+    // A different terminal cannot report for the assignee.
+    let wrong_sender = send(&fixture.coordinator, json!({}))?;
+    assert_eq!(
+        wrong_sender["lifecycle"]["action"], "rejected",
+        "{wrong_sender}"
+    );
+    assert_eq!(wrong_sender["lifecycle"]["code"], "sender_not_assignee");
+
+    // The assignee handle with the wrong pane is refused too.
+    let wrong_pane = send(&handle, json!({ "senderPaneKey": "pane-not-this-worker" }))?;
+    assert_eq!(
+        wrong_pane["lifecycle"]["action"], "rejected",
+        "{wrong_pane}"
+    );
+    assert_eq!(wrong_pane["lifecycle"]["code"], "sender_not_assignee");
+
+    // A malformed report is rejected before any lookup.
+    let mut invalid = json!({ "from": handle, "type": "worker_done", "payload": report });
+    invalid["payload"] = json!({ "taskId": task, "dispatchId": dispatch, "outcome": "done" });
+    let invalid = raw(&harness, "orchestration.send", invalid, contract())?
+        .map_err(|error| anyhow::anyhow!("send failed: {error}"))?;
+    assert_eq!(invalid["lifecycle"]["code"], "invalid_outcome");
+
+    // The assignee settles it.
+    let settled = send(&handle, json!({}))?;
+    assert_eq!(settled["lifecycle"]["action"], "settled", "{settled}");
+    assert_eq!(settled["lifecycle"]["outcome"], "succeeded");
+    assert_eq!(settled["lifecycle"]["duplicate"], false);
+
+    // The same report again is a no-op, not an error.
+    let duplicate = send(&handle, json!({}))?;
+    assert_eq!(duplicate["lifecycle"]["action"], "settled", "{duplicate}");
+    assert_eq!(duplicate["lifecycle"]["duplicate"], true);
+
+    // Only one worker_done message exists, so the replay wrote nothing.
+    let checked = orca(
+        &harness,
+        &[
+            "orchestration",
+            "check",
+            "--terminal",
+            &fixture.coordinator,
+            "--peek",
+            "--json",
+        ],
+    )?;
+    let count = checked["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| {
+                    message["type"] == "worker_done" && message_mentions(message, &dispatch)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(count, 1, "{checked}");
+
+    // A settled mailbox is not a target: mail there would never be read.
+    let inactive = raw(
+        &harness,
+        "orchestration.send",
+        json!({
+            "from": fixture.coordinator,
+            "to": format!("dispatch:{dispatch}"),
+            "subject": "late",
+            "body": "hello?",
+        }),
+        contract(),
+    )?
+    .err()
+    .context("send to a settled dispatch must fail")?;
+    assert_eq!(inactive["code"], "dispatch_inactive", "{inactive}");
+
+    let missing = raw(
+        &harness,
+        "orchestration.send",
+        json!({
+            "from": fixture.coordinator,
+            "to": "dispatch:dispatch_missing",
+            "subject": "late",
+            "body": "hello?",
+        }),
+        contract(),
+    )?
+    .err()
+    .context("send to a missing dispatch must fail")?;
+    assert_eq!(missing["code"], "dispatch_not_found", "{missing}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TC-09g: release closes only a settled, unkept worker
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tc09g_release_respects_keep_open_and_settlement() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "done")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "release housekeeping")?;
+
+    let start = |keep_open: bool, spec: &str| -> Result<(String, Value)> {
+        let task = task_create(&harness, &fixture, spec, "Release")?;
+        let worktree = format!("id:{}", fixture.worktree_id);
+        let mut args = vec![
+            "orchestration",
+            "worker-start",
+            "--task",
+            &task,
+            "--agent",
+            "claude",
+            "--worktree",
+            &worktree,
+            "--from",
+            &fixture.coordinator,
+            "--timeout-ms",
+            "30000",
+        ];
+        if keep_open {
+            args.push("--keep-open");
+        }
+        args.push("--json");
+        let started = orca(&harness, &args)?;
+        Ok((string_at(&started, "/dispatchId")?.to_owned(), started))
+    };
+    let settle = |dispatch: &str| -> Result<()> {
+        wait_until(Duration::from_secs(30), || {
+            let value = orca(
+                &harness,
+                &[
+                    "orchestration",
+                    "worker-show",
+                    "--dispatch",
+                    dispatch,
+                    "--json",
+                ],
+            )?;
+            Ok((value["state"] == "completed").then_some(value))
+        })?;
+        Ok(())
+    };
+
+    // Kept open only defers the close: release is the user's "done with this
+    // chat", and stock's retain is `user_requested`, not the tab-level
+    // `user_kept`, so a settled kept worker releases like any other.
+    let (kept, _) = start(true, "Keep me open.")?;
+    settle(&kept)?;
+    let released = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-release",
+            "--dispatch",
+            &kept,
+            "--json",
+        ],
+    )?;
+    assert_eq!(released["state"], "released", "{released}");
+    assert_eq!(
+        released["processAction"], "closed_agent_terminal",
+        "{released}"
+    );
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &kept,
+            "--json",
+        ],
+    )?;
+    assert_eq!(shown["terminalState"], "released", "{shown}");
+
+    // A second release is a no-op, not another close.
+    let again = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-release",
+            "--dispatch",
+            &kept,
+            "--json",
+        ],
+    )?;
+    assert_eq!(again["state"], "already_released", "{again}");
+
+    // An unkept worker releases the same way.
+    let (plain, _) = start(false, "Close me.")?;
+    // An existing worktree is not kept open by default; only --keep-open asks.
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &plain,
+            "--json",
+        ],
+    )?;
+    assert_eq!(shown["terminalState"], "active", "{shown}");
+    settle(&plain)?;
+    let released = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-release",
+            "--dispatch",
+            &plain,
+            "--json",
+        ],
+    )?;
+    assert_eq!(released["state"], "released", "{released}");
+
+    // An unknown Dispatch is not silently accepted.
+    assert_eq!(
+        orca_error(
+            &harness,
+            &[
+                "orchestration",
+                "worker-release",
+                "--dispatch",
+                "dispatch_missing",
+                "--json",
+            ],
+        )?,
+        "dispatch_not_found",
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TC-09i: a Task with another live Dispatch refuses the first report
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tc09i_a_task_with_another_active_dispatch_refuses_a_report() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "sleep")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "two dispatches")?;
+    let task = task_create(&harness, &fixture, "Two workers, one task.", "Twice")?;
+    let worktree = format!("id:{}", fixture.worktree_id);
+    let start = |from: &str| -> Result<(String, String)> {
+        let started = orca(
+            &harness,
+            &[
+                "orchestration",
+                "worker-start",
+                "--task",
+                &task,
+                "--agent",
+                "claude",
+                "--worktree",
+                &worktree,
+                "--from",
+                from,
+                "--timeout-ms",
+                "30000",
+                "--json",
+            ],
+        )?;
+        let dispatch = string_at(&started, "/dispatchId")?.to_owned();
+        let shown = orca(
+            &harness,
+            &[
+                "orchestration",
+                "worker-show",
+                "--dispatch",
+                &dispatch,
+                "--json",
+            ],
+        )?;
+        Ok((dispatch, string_at(&shown, "/terminal")?.to_owned()))
+    };
+    let (first, first_handle) = start(&fixture.coordinator)?;
+    let (second, _) = start(&fixture.coordinator)?;
+    assert_ne!(first, second);
+
+    // The older Dispatch reports while the newer one is still live, so the
+    // Task already has an active supervised Dispatch. Stock refuses the report.
+    let rejected = raw(
+        &harness,
+        "orchestration.send",
+        json!({
+            "from": first_handle,
+            "type": "worker_done",
+            "payload": {
+                "taskId": task,
+                "dispatchId": first,
+                "outcome": "succeeded",
+            },
+        }),
+        contract(),
+    )?
+    .map_err(|error| anyhow::anyhow!("send failed: {error}"))?;
+    assert_eq!(rejected["lifecycle"]["action"], "rejected", "{rejected}");
+    assert_eq!(rejected["lifecycle"]["code"], "inactive_dispatch");
+    assert!(
+        rejected["lifecycle"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(&second)),
+        "the refusal must name the live Dispatch: {rejected}"
+    );
+
+    // The refusal wrote nothing: the older Dispatch is still running.
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &first,
+            "--json",
+        ],
+    )?;
+    assert_eq!(shown["state"], "running", "{shown}");
+    assert_eq!(task_status(&harness, &fixture, &task)?, "dispatched");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TC-09h: the wake line reaches an agent terminal but never a shell
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tc09h_a_wake_line_reaches_agents_but_never_a_shell() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "sleep")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    let run = run_create(&harness, &fixture, "wake lines")?;
+
+    // An agent terminal with no Dispatch is a coordinator the monitor may wake.
+    let agent = orca(
+        &harness,
+        &[
+            "terminal",
+            "create",
+            "--worktree",
+            &format!("id:{}", fixture.worktree_id),
+            "--command",
+            &fakes.join("claude").display().to_string(),
+            "--json",
+        ],
+    )?;
+    let agent_handle = string_at(&agent, "/terminal/handle")?.to_owned();
+    wait_until(Duration::from_secs(20), || {
+        let read = orca(
+            &harness,
+            &["terminal", "read", "--terminal", &agent_handle, "--json"],
+        )?;
+        let ready = read["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("FAKE-AGENT claude ready"));
+        Ok(ready.then_some(read))
+    })?;
+
+    let send = |to: &str| -> Result<()> {
+        orca(
+            &harness,
+            &[
+                "orchestration",
+                "send",
+                "--from",
+                &fixture.coordinator,
+                "--to",
+                to,
+                "--run",
+                &run,
+                "--subject",
+                "wake",
+                "--body",
+                "check in",
+                "--json",
+            ],
+        )?;
+        Ok(())
+    };
+    let expected = format!(
+        "You have 1 orchestration message. Run `orca orchestration check --terminal {agent_handle}`."
+    );
+    send(&agent_handle)?;
+    wait_until(Duration::from_secs(20), || {
+        let read = orca(
+            &harness,
+            &["terminal", "read", "--terminal", &agent_handle, "--json"],
+        )?;
+        let woke = read["output"]
+            .as_str()
+            .is_some_and(|output| output.contains(expected.as_str()));
+        Ok(woke.then_some(read))
+    })?;
+
+    // A plain shell is never written to: the line is a command there.
+    send(&fixture.coordinator)?;
+    std::thread::sleep(Duration::from_secs(2));
+    let read = orca(
+        &harness,
+        &[
+            "terminal",
+            "read",
+            "--terminal",
+            &fixture.coordinator,
+            "--json",
+        ],
+    )?;
+    assert!(
+        !read.to_string().contains("orchestration message"),
+        "a shell must not be woken with a command line: {read}"
+    );
+    Ok(())
+}
 
 #[test]
 fn tc09d_a_replayed_mutation_returns_the_stored_result_once() -> Result<()> {
@@ -736,6 +1456,64 @@ fn tc09d_a_replayed_mutation_returns_the_stored_result_once() -> Result<()> {
 
     let runs = orca(&harness, &["orchestration", "run-list", "--json"])?;
     assert_eq!(runs["runs"].as_array().map(Vec::len), Some(1), "{runs}");
+
+    // The same id under a different method is a mismatch, not a replay.
+    let mismatch = raw(
+        &harness,
+        "orchestration.taskCreate",
+        json!({ "spec": "other", "taskTitle": "Other", "from": fixture.coordinator }),
+        extra,
+    )?
+    .err()
+    .context("a different method under a used request id must fail")?;
+    assert_eq!(mismatch["code"], "request_mismatch", "{mismatch}");
+
+    // A worker-start replay keeps its stored result: the stock CLI's
+    // --retry-request must print the same Dispatch, not a null or a second agent.
+    run_create(&harness, &fixture, "replay a start")?;
+    let task = task_create(&harness, &fixture, "Start once.", "Replay")?;
+    let worktree = format!("id:{}", fixture.worktree_id);
+    let request = "3f1c2b7e-3a41-4c8e-9f2d-0a1b2c3d4e5f";
+    let start = || -> Result<Value> {
+        orca(
+            &harness,
+            &[
+                "orchestration",
+                "worker-start",
+                "--task",
+                &task,
+                "--agent",
+                "claude",
+                "--worktree",
+                &worktree,
+                "--from",
+                &fixture.coordinator,
+                "--timeout-ms",
+                "30000",
+                "--retry-request",
+                request,
+                "--json",
+            ],
+        )
+    };
+    let first = start()?;
+    let second = start()?;
+    assert_eq!(second["dispatchId"], first["dispatchId"], "{second}");
+    assert_eq!(second["state"], "ready", "{second}");
+    let listed = orca(&harness, &["orchestration", "worker-list", "--json"])?;
+    let started = listed["workers"]
+        .as_array()
+        .map(|workers| {
+            workers
+                .iter()
+                .filter(|worker| worker["taskId"] == task.as_str())
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        started, 1,
+        "a replay must not launch a second worker: {listed}"
+    );
     Ok(())
 }
 
@@ -1001,7 +1779,8 @@ fn deps_gates_keep_open_group_sends_stop_and_reset() -> Result<()> {
     )?;
     assert_eq!(task_status(&harness, &fixture, &gated)?, "ready");
 
-    // A keep-open worker stays retained after it settles.
+    // A keep-open worker is retained for the user: a live kept worker cannot be
+    // released, and the terminal stays open instead of being closed.
     let kept_task = task_create(&harness, &fixture, "kept", "Kept")?;
     let kept = orca(
         &harness,
@@ -1037,16 +1816,44 @@ fn deps_gates_keep_open_group_sends_stop_and_reset() -> Result<()> {
         Ok((value["terminalState"] == "retained").then_some(value))
     })?;
     assert_eq!(retained["terminalState"], "retained", "{retained}");
-    orca(
+    // Release is post-completion cleanup: a worker that is still running is
+    // refused, and its terminal is left alone.
+    assert_eq!(
+        orca_error(
+            &harness,
+            &[
+                "orchestration",
+                "worker-release",
+                "--dispatch",
+                &kept_dispatch,
+                "--json",
+            ],
+        )?,
+        "dispatch_inactive",
+    );
+    let live = orca(
         &harness,
         &[
             "orchestration",
-            "worker-release",
+            "worker-show",
             "--dispatch",
             &kept_dispatch,
             "--json",
         ],
     )?;
+    assert_eq!(live["state"], "running", "{live}");
+    // A retained worker is still the runtime's to cancel: stop ends it.
+    let stopped_kept = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-stop",
+            "--dispatch",
+            &kept_dispatch,
+            "--json",
+        ],
+    )?;
+    assert_eq!(stopped_kept["state"], "stopped", "{stopped_kept}");
 
     // A group send reaches the Run's live worker.
     let stopped_task = task_create(&harness, &fixture, "long", "Long")?;
