@@ -48,6 +48,19 @@ agents are found), `--dry-run` (prints every action, writes nothing),
 idempotent: binaries and the unit are replaced with the same content, and an
 existing `~/.config/orca-rs/config.toml` is never overwritten.
 
+`--unit-dir` and `<prefix>/bin` must not themselves be symlinks. Symlinked
+parent directories are allowed, so a dotfile manager may point
+`~/.config/systemd` at a checkout, but only when the fully resolved path is
+outside `~/.config/orca`; a redirect into the stock folder is still refused.
+
+### Upgrading
+
+Settle or stop in-flight workers before replacing an older orca-rs. A Dispatch
+created before the pane-key binding (schema migration 0007) stores no sender
+pane key, so its `worker_done` can no longer be verified and is refused with
+"dispatch … predates pane-key binding; settle or stop it from the coordinator".
+Settling or stopping those workers first avoids one that can never report.
+
 ## Uninstall
 
 ```sh

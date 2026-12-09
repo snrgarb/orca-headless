@@ -723,6 +723,119 @@ pub(crate) fn seed_device(
     DeviceRegistry::new(data_dir).write_document(&document)
 }
 
+/// Test-only seams that hold one ticket exchange at a chosen point, so a test
+/// can make a revalidation tick land while the exchange is really in flight
+/// instead of racing a millisecond timer.
+#[cfg(test)]
+pub(crate) mod exchange_gate {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use tokio::sync::Notify;
+
+    /// Where an exchange pauses.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Stage {
+        /// Before the registry lock is taken, so a test can revoke the device
+        /// and let the locked read refuse the ticket.
+        BeforeRead,
+        /// After the registry write commits and before the reply is built, so
+        /// a test can let the spent ticket fail a revalidation tick.
+        AfterCommit,
+    }
+
+    struct Slot {
+        data_dir: PathBuf,
+        device_id: String,
+        stage: Stage,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[derive(Default)]
+    struct State {
+        slots: Vec<Slot>,
+        failures: HashMap<String, Arc<AtomicUsize>>,
+    }
+
+    fn state() -> &'static Mutex<State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(State::default()))
+    }
+
+    /// One armed pause. `entered` fires when the exchange reaches the stage
+    /// and `release` lets it continue.
+    pub(crate) struct Gate {
+        pub(crate) entered: Arc<Notify>,
+        pub(crate) release: Arc<Notify>,
+    }
+
+    /// Arm a pause for this data folder, device and stage. A later `pause`
+    /// consumes it, so it fires once.
+    pub(crate) fn install(data_dir: &Path, device_id: &str, stage: Stage) -> Gate {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        state()
+            .lock()
+            .expect("exchange gate state")
+            .slots
+            .push(Slot {
+                data_dir: data_dir.to_path_buf(),
+                device_id: device_id.to_owned(),
+                stage,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+        Gate { entered, release }
+    }
+
+    /// Pause here when a test armed this stage; otherwise return immediately.
+    pub(crate) async fn pause(data_dir: &Path, device_id: &str, stage: Stage) {
+        let slot = {
+            let mut state = state().lock().expect("exchange gate state");
+            state
+                .slots
+                .iter()
+                .position(|slot| {
+                    slot.stage == stage && slot.device_id == device_id && slot.data_dir == data_dir
+                })
+                .map(|index| state.slots.remove(index))
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        slot.entered.notify_one();
+        slot.release.notified().await;
+    }
+
+    /// Watch failed revalidation ticks for one device. The counter starts at
+    /// zero, so a test can wait for the tick that belongs to its own session.
+    pub(crate) fn watch_failures(device_id: &str) -> Arc<AtomicUsize> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        state()
+            .lock()
+            .expect("exchange gate state")
+            .failures
+            .insert(device_id.to_owned(), Arc::clone(&counter));
+        counter
+    }
+
+    /// Count a failed revalidation tick for a watched device.
+    pub(crate) fn record_failure(device_id: &str) {
+        let counter = state()
+            .lock()
+            .expect("exchange gate state")
+            .failures
+            .get(device_id)
+            .cloned();
+        if let Some(counter) = counter {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -65,19 +65,30 @@ impl CutoverPaths {
         }
     }
 
-    /// Refuse a shim dir that resolves into the stock `~/.config/orca` tree.
+    /// Refuse a shim dir, data folder or state folder that resolves into the
+    /// stock `~/.config/orca` tree.
     ///
     /// The check canonicalises the longest existing prefix so a symlinked path
-    /// cannot smuggle the shim inside the tree this command promises never to
-    /// change.
+    /// cannot smuggle any of this command's files inside the tree it promises
+    /// never to change. The default data folder is checked too: a
+    /// `~/.config/orca-rs` symlink into `~/.config/orca` would otherwise let
+    /// the state and config land in the stock install.
     pub fn check_not_stock(&self) -> Result<()> {
         let stock = canonicalish(&self.home.join(".config/orca"));
-        let shim = canonicalish(&self.shim_dir);
-        if shim == stock || shim.starts_with(&stock) {
-            bail!(
-                "refusing to put the cutover shim under {}: --shim-dir must stay outside the stock Orca data folder",
-                stock.display()
-            );
+        let state_dir = self.state.parent().unwrap_or(&self.data_dir);
+        for (label, path) in [
+            ("--shim-dir", self.shim_dir.as_path()),
+            ("the data folder", self.data_dir.as_path()),
+            ("the cutover state folder", state_dir),
+        ] {
+            let resolved = canonicalish(path);
+            if resolved == stock || resolved.starts_with(&stock) {
+                bail!(
+                    "refusing to use {label} {}: it resolves inside the stock Orca data folder {}",
+                    path.display(),
+                    stock.display()
+                );
+            }
         }
         Ok(())
     }
@@ -260,6 +271,7 @@ pub fn enable(paths: &CutoverPaths, dry_run: bool) -> Result<()> {
         "shim": paths.shim,
         "shimDir": paths.shim_dir,
         "shimDirCreated": shim_dir_created,
+        "stateDir": paths.state.parent().map(|dir| dir.display().to_string()),
         "stateDirCreated": state_dir_created,
         "dataDir": paths.data_dir,
         "stockWrapper": paths.stock_wrapper,
@@ -355,13 +367,20 @@ pub fn disable(paths: &CutoverPaths, dry_run: bool) -> Result<()> {
         return Ok(());
     }
     // Remove a directory only when this command created it and it is empty, so
-    // an owner's unrelated files, and their directories, survive.
-    if marker_created(marker.as_ref(), "stateDirCreated") {
-        if let Some(parent) = paths.state.parent() {
+    // an owner's unrelated files, and their directories, survive. The marker's
+    // boolean only counts when the directory it recorded is still the one this
+    // invocation derived: a stale marker must not delete a different path.
+    if let Some(parent) = paths.state.parent() {
+        if marker_created(marker.as_ref(), "stateDirCreated", "stateDir", parent) {
             let _ = fs::remove_dir(parent);
         }
     }
-    if marker_created(marker.as_ref(), "shimDirCreated") {
+    if marker_created(
+        marker.as_ref(),
+        "shimDirCreated",
+        "shimDir",
+        &paths.shim_dir,
+    ) {
         let _ = fs::remove_dir(&paths.shim_dir);
     }
     println!("cutover disabled");
@@ -478,12 +497,17 @@ fn read_marker(path: &Path) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
-/// True when the marker records that this command created that directory.
-fn marker_created(marker: Option<&Value>, key: &str) -> bool {
-    marker
-        .and_then(|marker| marker.get(key))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+/// True when the marker both recorded that this command created `directory`
+/// and recorded the same directory this invocation derived.
+fn marker_created(marker: Option<&Value>, key: &str, dir_key: &str, directory: &Path) -> bool {
+    let Some(marker) = marker else {
+        return false;
+    };
+    let created = marker.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let recorded = marker.get(dir_key).and_then(Value::as_str);
+    created
+        && recorded
+            .is_some_and(|recorded| canonicalish(Path::new(recorded)) == canonicalish(directory))
 }
 
 /// Decide whether the file at `path` is a shim this command wrote.
@@ -586,7 +610,12 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))?;
+    if let Err(error) = fs::rename(&temp, path) {
+        // A failed rename must not leave the temporary neighbour behind; the
+        // caller may retry, and a stale temp file would look like a crash.
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("replace {}", path.display()));
+    }
     Ok(())
 }
 
@@ -656,6 +685,41 @@ mod tests {
     }
 
     #[test]
+    fn disable_keeps_directories_a_stale_marker_did_not_create() {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = CutoverPaths::resolve(home.path(), None);
+        std::fs::create_dir_all(&paths.shim_dir).expect("shim dir");
+        std::fs::create_dir_all(paths.state.parent().unwrap()).expect("state dir");
+        std::fs::write(
+            &paths.shim,
+            format!("#!/usr/bin/env sh\n{SHIM_HEADER}\nexit 0\n"),
+        )
+        .expect("shim");
+        let marker = json!({
+            "version": 1,
+            "enabled": true,
+            "shim": paths.shim,
+            "shimDir": "/somewhere/else/bin",
+            "shimDirCreated": true,
+            "stateDir": "/somewhere/else/cutover",
+            "stateDirCreated": true,
+        });
+        std::fs::write(&paths.state, marker.to_string()).expect("marker");
+
+        disable(&paths, false).expect("disable");
+        assert!(!paths.shim.exists(), "the recorded shim is removed");
+        assert!(!paths.state.exists(), "the marker is removed");
+        assert!(
+            paths.shim_dir.is_dir(),
+            "a directory the recorded marker did not create must survive"
+        );
+        assert!(
+            paths.state.parent().unwrap().is_dir(),
+            "the state directory the recorded marker did not create must survive"
+        );
+    }
+
+    #[test]
     fn path_first_only_matches_the_first_entry() {
         let shim = Path::new("/home/u/.config/orca-rs/cutover/bin");
         let first = std::ffi::OsStr::new("/home/u/.config/orca-rs/cutover/bin:/usr/bin");
@@ -663,5 +727,80 @@ mod tests {
         assert!(shim_is_first_on_path(shim, Some(first)));
         assert!(!shim_is_first_on_path(shim, Some(second)));
         assert!(!shim_is_first_on_path(shim, None));
+    }
+
+    #[test]
+    fn a_data_folder_symlinked_into_the_stock_tree_is_refused() {
+        let home = tempfile::tempdir().expect("temp home");
+        let stock = home.path().join(".config/orca");
+        std::fs::create_dir_all(&stock).expect("stock dir");
+        std::os::unix::fs::symlink(&stock, home.path().join(".config/orca-rs"))
+            .expect("symlink the data folder");
+        let paths = CutoverPaths::resolve(home.path(), None);
+        let error = paths.check_not_stock().unwrap_err();
+        assert!(
+            error.to_string().contains("stock Orca data folder"),
+            "{error}"
+        );
+
+        // The same for a state folder symlinked on its own.
+        let home = tempfile::tempdir().expect("temp home");
+        let stock = home.path().join(".config/orca");
+        std::fs::create_dir_all(&stock).expect("stock dir");
+        std::fs::create_dir_all(home.path().join(".config/orca-rs")).expect("data dir");
+        std::os::unix::fs::symlink(&stock, home.path().join(".config/orca-rs/cutover"))
+            .expect("symlink the state folder");
+        let paths = CutoverPaths::resolve(home.path(), Some(&home.path().join("cutover-shim")));
+        let error = paths.check_not_stock().unwrap_err();
+        assert!(error.to_string().contains("state folder"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("state.json");
+        // A directory at the destination makes rename fail after the temp file
+        // was written.
+        std::fs::create_dir(&target).expect("blocking directory");
+        write_atomic(&target, b"payload", 0o600).expect_err("rename onto a directory fails");
+        let temp = dir
+            .path()
+            .join(format!(".state.json.tmp-{}", std::process::id()));
+        assert!(!temp.exists(), "the temporary neighbour must be removed");
+    }
+
+    #[test]
+    fn a_stale_marker_cannot_remove_a_different_directory() {
+        let marker = json!({
+            "shim": "/home/u/.config/orca-rs/cutover/bin/orca",
+            "shimDir": "/home/u/.config/orca-rs/cutover/bin",
+            "shimDirCreated": true,
+            "stateDir": "/home/u/.config/orca-rs/cutover",
+            "stateDirCreated": true,
+        });
+        assert!(marker_created(
+            Some(&marker),
+            "shimDirCreated",
+            "shimDir",
+            Path::new("/home/u/.config/orca-rs/cutover/bin")
+        ));
+        assert!(!marker_created(
+            Some(&marker),
+            "shimDirCreated",
+            "shimDir",
+            Path::new("/home/u/somewhere-else")
+        ));
+        assert!(!marker_created(
+            Some(&marker),
+            "stateDirCreated",
+            "stateDir",
+            Path::new("/home/u/somewhere-else")
+        ));
+        assert!(!marker_created(
+            None,
+            "shimDirCreated",
+            "shimDir",
+            Path::new("/home/u/.config/orca-rs/cutover/bin")
+        ));
     }
 }

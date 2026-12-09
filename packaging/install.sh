@@ -106,6 +106,7 @@ done
 [[ -n $PREFIX ]] || die "--prefix must not be empty"
 [[ $PREFIX != / ]] || die "refusing to install into /"
 PREFIX=$(realpath -m -- "$PREFIX")
+UNIT_DIR_ARG=$UNIT_DIR
 UNIT_DIR=$(realpath -m -- "$UNIT_DIR")
 BIN_DIR="$PREFIX/bin"
 UNIT_FILE="$UNIT_DIR/orca-rs.service"
@@ -114,6 +115,26 @@ MANIFEST="$SHARE_DIR/install-manifest.txt"
 DATA_DIR=$(realpath -m -- "$HOME/.config/orca-rs")
 CONFIG_FILE="$DATA_DIR/config.toml"
 STOCK_DIR=$(realpath -m -- "$HOME/.config/orca")
+
+# Refuse a redirect that could land this script's files in the stock Orca
+# folder. A symlink at the final component is always refused, because writing
+# through it lands a file outside the prefix the owner named. A symlinked
+# ancestor is allowed for dotfile managers (`~/.config/systemd` -> a symlink)
+# only when the fully resolved path stays outside ~/.config/orca.
+require_unredirected_dir() {
+    local label=$1 dir=$2 resolved
+    if [[ -L $dir ]]; then
+        die "$label $dir is a symlink; refusing to install there"
+    fi
+    resolved=$(realpath -m -- "$dir")
+    case "$resolved/" in
+        "$STOCK_DIR"/*)
+            die "$label $dir resolves to $resolved inside the stock Orca folder; refusing to install there"
+            ;;
+    esac
+}
+require_unredirected_dir "--prefix/bin" "$BIN_DIR"
+require_unredirected_dir "--unit-dir" "$UNIT_DIR_ARG"
 
 # The unit interpolates the prefix and the agent PATH into systemd's own
 # syntax, where whitespace splits argv and `%` starts a specifier. Refuse such
@@ -274,16 +295,19 @@ uninstall() {
 
     local -A listed=()
     local kind raw target
+    local rejected=0
     while IFS=$'\t' read -r kind raw || [[ -n $kind ]]; do
         case "$kind" in
             '' | '#'*) continue ;;
             file)
                 if ! target=$(resolve_owned_path "$raw"); then
                     warn "ignoring manifest entry for $raw: not a path this script installs"
+                    rejected=1
                     continue
                 fi
                 if [[ $target == "$CONFIG_FILE" ]]; then
                     warn "ignoring manifest entry for $raw: that is the config, not an installed file"
+                    rejected=1
                     continue
                 fi
                 listed[$target]=file
@@ -291,16 +315,19 @@ uninstall() {
             config)
                 if ! target=$(resolve_owned_path "$raw"); then
                     warn "ignoring manifest entry for $raw: not a path this script installs"
+                    rejected=1
                     continue
                 fi
                 if [[ $target != "$CONFIG_FILE" ]]; then
                     warn "ignoring manifest entry for $raw: that is not the config file"
+                    rejected=1
                     continue
                 fi
                 listed[$target]=config
                 ;;
             *)
                 warn "ignoring unknown manifest entry '$kind' for $raw"
+                rejected=1
                 ;;
         esac
     done <"$MANIFEST"
@@ -319,6 +346,10 @@ uninstall() {
 
     if ((DRY_RUN)); then
         say "would remove $MANIFEST"
+    elif ((rejected)); then
+        # Keep the manifest so an owner can see which entries were refused and
+        # fix them; deleting it would orphan any file it still names.
+        say "kept $MANIFEST: some entries were rejected (see the warnings above)"
     else
         rm -f -- "$MANIFEST"
         rmdir -- "$SHARE_DIR" 2>/dev/null || true
@@ -406,7 +437,7 @@ install_files() {
         if ((config_owned)); then
             printf 'config\t%s\n' "$CONFIG_FILE"
         fi
-    } >"$MANIFEST"
+    } | write_file_atomic "$MANIFEST" 0644
 
     if ((config_created)); then
         mkdir -p -- "$DATA_DIR"

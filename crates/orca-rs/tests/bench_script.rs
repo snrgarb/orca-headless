@@ -54,11 +54,14 @@ fn require_daemon_or_skip(ptyd: &Path) -> Result<bool> {
 /// in this file in parallel and other worktrees run their own suites, so any
 /// `orca-rs-bench-` process on the machine is not necessarily ours.
 fn leftover_processes(marker: &Path) -> Result<Vec<String>> {
+    // Match on the private TMPDIR alone. Prefiltering by process name would
+    // miss a leaked process that carries the marker but was renamed, or that
+    // is not orca-rs/orca-ptyd at all (a fake agent, a shell).
+    let marker = marker.display().to_string();
     let pgrep = Command::new("pgrep")
-        .args(["-af", "orca-rs|orca-ptyd"])
+        .args(["-af", &marker])
         .output()
         .context("run pgrep")?;
-    let marker = marker.display().to_string();
     Ok(String::from_utf8_lossy(&pgrep.stdout)
         .lines()
         .filter(|line| line.contains(&marker))
@@ -74,6 +77,27 @@ fn temp_dir_entries(tmp: &Path) -> Result<Vec<String>> {
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect())
+}
+
+#[test]
+fn the_orcad_probe_counts_only_this_users_processes() -> Result<()> {
+    let script = repo_root().join("packaging/bench/bench_client_test.py");
+    let output = Command::new("python3")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .context("run the bench_client unit checks")?;
+    if !output.status.success() {
+        bail!(
+            "bench_client_test.py failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -340,6 +364,7 @@ fn the_client_opens_one_connection_per_request() -> Result<()> {
         .env_clear()
         .env("HOME", home.display().to_string())
         .env("PATH", "/usr/bin:/bin")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
         .context("run the bench client against the stub")?;
     if !output.status.success() {

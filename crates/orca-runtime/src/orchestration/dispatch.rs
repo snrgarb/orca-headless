@@ -95,6 +95,11 @@ pub async fn dispatch(
     };
 
     let now = time::now_millis();
+    // Bind reports to the target pane now, while its terminal row exists. The
+    // handle alone is public in `worker-list`, so it is not proof.
+    let assignee_pane_key = orca_store::terminals::find(connection, &to)
+        .map_err(store_error)?
+        .map(|terminal| terminal.pane_key);
     let mut dispatch = DispatchRow {
         id: crate::handlers::new_id(crate::ids::dispatch_id())?,
         run_id: run.id.clone(),
@@ -110,6 +115,7 @@ pub async fn dispatch(
         outcome: None,
         error: None,
         auto_release_at: None,
+        assignee_pane_key,
         created_at: now,
         updated_at: now,
     };

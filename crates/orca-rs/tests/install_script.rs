@@ -297,12 +297,92 @@ fn uninstall_ignores_a_tampered_manifest() -> Result<()> {
         stderr.contains(&stock_wrapper.display().to_string()),
         "the stock wrapper entry is reported: {stderr}"
     );
-    // The files the script did install are still removed.
+    // The files the script did install are still removed, but the manifest is
+    // kept: it still lists entries that were refused, and deleting it would
+    // hide them and orphan anything it names.
     assert!(!fixture.prefix.join("bin/orca-rs").exists());
     assert!(!fixture.prefix.join("bin/orca-ptyd").exists());
     assert!(!fixture.unit().exists());
-    assert!(!fixture.manifest().exists());
+    assert!(
+        fixture.manifest().is_file(),
+        "a manifest with rejected entries must be kept"
+    );
     assert!(stdout.contains("removed"), "{stdout}");
+    assert!(
+        stdout.contains("kept") && stdout.contains("rejected"),
+        "the kept manifest is explained: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn installing_through_a_symlinked_bin_directory_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let elsewhere = fixture.home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere)?;
+    std::fs::create_dir_all(&fixture.prefix)?;
+    std::os::unix::fs::symlink(&elsewhere, fixture.prefix.join("bin"))?;
+    let output = fixture.run(&["--dry-run"])?;
+    assert!(!output.status.success(), "a symlinked bin dir is refused");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert!(
+        !elsewhere.join("orca-rs").exists(),
+        "nothing may be written through the symlink"
+    );
+    Ok(())
+}
+
+#[test]
+fn installing_into_a_symlinked_unit_directory_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let elsewhere = fixture.home.path().join("elsewhere-units");
+    std::fs::create_dir_all(&elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, &fixture.unit_dir)?;
+    let output = fixture.run(&["--dry-run"])?;
+    assert!(!output.status.success(), "a symlinked unit dir is refused");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert!(
+        !elsewhere.join("orca-rs.service").exists(),
+        "nothing may be written through the symlink"
+    );
+    Ok(())
+}
+
+#[test]
+fn installing_through_a_symlinked_ancestor_outside_the_stock_folder_is_allowed() -> Result<()> {
+    let fixture = Fixture::new()?;
+    // A dotfile-manager layout: ~/.config/systemd is a link into a checkout.
+    let dotfiles = fixture.home.path().join("dotfiles/systemd");
+    std::fs::create_dir_all(dotfiles.join("user"))?;
+    std::fs::create_dir_all(fixture.home.path().join(".config"))?;
+    std::os::unix::fs::symlink(&dotfiles, fixture.home.path().join(".config/systemd"))?;
+    let unit_dir = fixture.home.path().join(".config/systemd/user");
+    let output = fixture.run_paths(&fixture.prefix, &unit_dir, &["--dry-run"])?;
+    let stdout = success(&output)?;
+    assert!(
+        stdout.contains("would render"),
+        "a symlinked ancestor outside the stock folder must be allowed: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn installing_through_a_symlinked_ancestor_into_the_stock_folder_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let stock = fixture.home.path().join(".config/orca/systemd");
+    std::fs::create_dir_all(stock.join("user"))?;
+    // The final component is a real directory; only the ancestor is a link.
+    std::os::unix::fs::symlink(&stock, fixture.home.path().join("units-link"))?;
+    let unit_dir = fixture.home.path().join("units-link/user");
+    let output = fixture.run_paths(&fixture.prefix, &unit_dir, &["--dry-run"])?;
+    assert!(
+        !output.status.success(),
+        "an ancestor that resolves into the stock folder is refused"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("stock Orca"), "{stderr}");
     Ok(())
 }
 
