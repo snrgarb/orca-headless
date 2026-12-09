@@ -93,6 +93,7 @@ ptyd_systemd_scope = true   # the packaged unit: see "PTY daemon" below
 
 [logging]
 level = "info"
+wire_trace = false          # opt-in wire capture; ORCA_RS_WIRE_TRACE=1 overrides
 ```
 
 `advertise` must be an IP literal or hostname, never a URL or a wildcard.
@@ -120,6 +121,38 @@ journalctl --user -u orca-rs -f
 
 The PTY daemon writes `~/.config/orca-rs/orca-ptyd.log` (0600); the runtime
 logs to the journal. Agent hook traffic is loopback-only.
+
+### Tracing a remote client ("Add server" fails)
+
+The runtime can log one metadata line per WebSocket event, so a capture from
+the LXC shows exactly what a desktop or mobile client asked for. It is **off by
+default**; turn it on for one attempt and turn it off afterwards:
+
+```sh
+# Either edit ~/.config/orca-rs/config.toml and set, under [logging]:
+#   wire_trace = true
+# or override for the restart without editing the file:
+systemctl --user set-environment ORCA_RS_WIRE_TRACE=1
+systemctl --user restart orca-rs
+journalctl --user -u orca-rs -f          # reproduce "Add server" now
+systemctl --user unset-environment ORCA_RS_WIRE_TRACE
+systemctl --user restart orca-rs
+```
+
+Each line carries a `conn=<id>` and `key=value` fields. The `event=` values
+are: `accept` (peer IP and source class: loopback, LAN or tailscale),
+`stage` (each handshake stage and its outcome), `hello`/`e2ee` (message type and
+byte size), `request` (method, request id, and **params key names only**),
+`response` (`ok`, or the error code, and elapsed ms), `subscription`
+(`opened`/`closed`), `frame` (`dir`, kind, bytes), and `close`/`session_end`
+(close code, reason, which side closed, time since accept, and frame counters).
+An unknown method appears as `event=unsupported method=…`, which is the fastest
+way to see what the client still needs.
+
+The trace never logs tokens, tickets, keys, device secrets, nonces, param or
+result values, or terminal content; a test with known secret strings pins
+that. If a capture is needed for a bug report, the lines are safe to share —
+but still read them before posting.
 
 ## The PTY daemon survives `systemctl --user restart orca-rs`
 

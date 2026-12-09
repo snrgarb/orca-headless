@@ -9,6 +9,7 @@ pub mod device_auth;
 pub mod e2ee;
 pub mod limits;
 pub mod source;
+pub mod trace;
 
 use std::future::Future;
 use std::io;
@@ -41,6 +42,7 @@ use self::e2ee::{
 };
 use self::limits::{AuthFailureLimiter, WebSocketLogs};
 use self::source::SourcePolicy;
+use self::trace::WireTrace;
 
 /// Close code for an unauthenticated or refused connection.
 pub const CLOSE_UNAUTHORIZED: u16 = 4001;
@@ -103,6 +105,8 @@ pub struct WebSocketSettings {
     pub max_connections: usize,
     /// How often an open session re-validates its credential while idle.
     pub reauth_interval: Duration,
+    /// Opt-in metadata trace of one connection's wire events.
+    pub wire_trace: bool,
 }
 
 impl WebSocketSettings {
@@ -116,6 +120,7 @@ impl WebSocketSettings {
             write_timeout: WRITE_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             reauth_interval: DEFAULT_REAUTH_INTERVAL,
+            wire_trace: false,
         }
     }
 }
@@ -135,6 +140,8 @@ struct Shared {
     reauth_interval: Duration,
     /// Failed-authentication budget per source address.
     auth_limits: AuthFailureLimiter,
+    /// Opt-in metadata trace (`[logging] wire_trace`).
+    wire_trace: bool,
 }
 
 /// What authenticated a session, kept so every request can be re-checked.
@@ -184,6 +191,7 @@ impl WebSocketServer {
                 // revalidation timer harmless if a caller forgets to set one.
                 reauth_interval: settings.reauth_interval.max(Duration::from_millis(1)),
                 auth_limits: AuthFailureLimiter::default(),
+                wire_trace: settings.wire_trace,
             }),
         }
     }
@@ -241,6 +249,8 @@ async fn serve_connection(
     permits: &Arc<Semaphore>,
     refused: &Arc<Semaphore>,
 ) {
+    let trace = WireTrace::new(shared.wire_trace, peer_ip);
+    trace.accept();
     // Two reasons to refuse before any hello byte is read: D6's source policy,
     // and a source that already burnt its failed-authentication budget.
     let reason = if shared.policy.refuses(peer_ip) {
@@ -260,10 +270,11 @@ async fn serve_connection(
                     "refused a WebSocket connection over the refusal budget"
                 );
             }
+            trace.refused("refusal budget exhausted");
             drop(stream);
             return;
         };
-        refuse_connection(stream, peer_ip, reason).await;
+        refuse_connection(stream, peer_ip, reason, &trace).await;
         return;
     }
 
@@ -277,12 +288,13 @@ async fn serve_connection(
                 "refused a WebSocket connection over the concurrency cap"
             );
         }
+        trace.refused("concurrency cap");
         // Dropping the stream closes it before the upgrade, so nothing is
         // buffered or queued.
         drop(stream);
         return;
     };
-    handle_connection(stream, shared, peer_ip).await;
+    handle_connection(stream, shared, peer_ip, &trace).await;
 }
 
 fn is_transient(error: &io::Error) -> bool {
@@ -302,7 +314,12 @@ fn is_transient(error: &io::Error) -> bool {
 /// evaluated before any hello byte is read or parsed. The whole path is capped
 /// by [`REFUSED_TIMEOUT`] so a peer that stalls the upgrade cannot hold the
 /// small refusal budget for long.
-async fn refuse_connection(stream: TcpStream, peer_ip: IpAddr, reason: &'static str) {
+async fn refuse_connection(
+    stream: TcpStream,
+    peer_ip: IpAddr,
+    reason: &'static str,
+    trace: &WireTrace,
+) {
     tracing::debug!(%peer_ip, reason, "refused a WebSocket connection");
     let refusal = async {
         let config = WebSocketConfig {
@@ -313,14 +330,29 @@ async fn refuse_connection(stream: TcpStream, peer_ip: IpAddr, reason: &'static 
             ..WebSocketConfig::default()
         };
         let Ok(mut socket) = accept_async_with_config(stream, Some(config)).await else {
+            trace.stage("upgrade", "failed");
             return;
         };
-        let _ = send_close(&mut socket, CLOSE_UNAUTHORIZED, reason, WRITE_TIMEOUT).await;
+        trace.stage("upgrade", "ok");
+        let _ = send_close(
+            &mut socket,
+            CLOSE_UNAUTHORIZED,
+            reason,
+            WRITE_TIMEOUT,
+            trace,
+        )
+        .await;
     };
     let _ = tokio::time::timeout(REFUSED_TIMEOUT, refusal).await;
+    trace.session_end(false);
 }
 
-async fn handle_connection(stream: TcpStream, shared: Arc<Shared>, peer_ip: IpAddr) {
+async fn handle_connection(
+    stream: TcpStream,
+    shared: Arc<Shared>,
+    peer_ip: IpAddr,
+    trace: &WireTrace,
+) {
     // The handshake timeout also bounds the WebSocket upgrade, so a peer that
     // opens TCP and stalls before completing the upgrade cannot pin a slot.
     // The upgrade-time wire cap is fixed here (tungstenite cannot raise it after
@@ -336,21 +368,26 @@ async fn handle_connection(stream: TcpStream, shared: Arc<Shared>, peer_ip: IpAd
     )
     .await;
     let Ok(Ok(mut socket)) = upgraded else {
+        trace.stage("upgrade", "failed");
+        trace.session_end(true);
         return;
     };
+    trace.stage("upgrade", "ok");
 
-    match run_session(&mut socket, &shared, peer_ip).await {
+    match run_session(&mut socket, &shared, peer_ip, trace).await {
         Ok(()) => {
             // The peer may already be gone or have stopped reading. A graceful
             // close waits on the peer (and writes into a full send queue), so
             // bound it exactly like a send; otherwise it pins the permit.
             let _ = tokio::time::timeout(shared.write_timeout, socket.close(None)).await;
+            trace.session_end(false);
         }
         Err(_) => {
             // A send timed out (or the stream failed): the socket is already in
             // an error state, so a graceful close would block again. Drop it and
             // release the permit immediately.
             drop(socket);
+            trace.session_end(true);
         }
     }
 }
@@ -360,35 +397,71 @@ async fn run_session(
     socket: &mut WebSocketStream<TcpStream>,
     shared: &Shared,
     peer_ip: IpAddr,
+    trace: &WireTrace,
 ) -> io::Result<()> {
     let timeout = shared.write_timeout;
     let Some(message) = receive_message(socket, shared.handshake_timeout).await? else {
-        send_close(socket, CLOSE_UNAUTHORIZED, "handshake timed out", timeout).await?;
+        trace.stage_reason("hello", "failed", "handshake timed out");
+        send_close(
+            socket,
+            CLOSE_UNAUTHORIZED,
+            "handshake timed out",
+            timeout,
+            trace,
+        )
+        .await?;
         return Ok(());
     };
     if message.len() > PRE_AUTH_MAX_BYTES {
         tracing::debug!(bytes = message.len(), "refused an oversized pre-auth hello");
+        trace.stage_reason(
+            "hello",
+            "failed",
+            &format!("handshake frame too large: {} bytes", message.len()),
+        );
         send_close(
             socket,
             CLOSE_UNAUTHORIZED,
             "handshake frame too large",
             timeout,
+            trace,
         )
         .await?;
         return Ok(());
     }
+    let hello_bytes = message.len();
+    let hello_is_data = matches!(message, Message::Text(_) | Message::Binary(_));
     let Some(hello_value) = control_json(socket, message, timeout).await? else {
-        send_close(socket, CLOSE_UNAUTHORIZED, "handshake timed out", timeout).await?;
+        trace.stage_reason(
+            "hello",
+            "failed",
+            if hello_is_data {
+                "the hello frame is not valid JSON"
+            } else {
+                "the hello frame is not text or binary"
+            },
+        );
+        send_close(
+            socket,
+            CLOSE_UNAUTHORIZED,
+            "handshake timed out",
+            timeout,
+            trace,
+        )
+        .await?;
         return Ok(());
     };
+    trace.hello(&hello_value, hello_bytes);
     let hello = match e2ee::validate_hello(&hello_value) {
         Ok(hello) => hello,
         Err(reason) => {
             tracing::debug!(reason, "refused the E2EE hello");
-            send_close(socket, CLOSE_UNAUTHORIZED, &reason, timeout).await?;
+            trace.stage_reason("hello", "refused", &reason);
+            send_close(socket, CLOSE_UNAUTHORIZED, &reason, timeout, trace).await?;
             return Ok(());
         }
     };
+    trace.stage("hello", "ok");
 
     // Refuse a non-contributory key exchange (all-zero or low-order client
     // key) before any key is derived or `e2ee_ready` is sent.
@@ -396,11 +469,13 @@ async fn run_session(
     // when the schedule is derived (a plain `[u8; 32]` is `Copy`).
     let Some(shared_secret) = shared.keypair.shared_key(&hello.client_public_key) else {
         tracing::debug!("refused a non-contributory client public key");
+        trace.stage_reason("hello", "refused", "weak client public key");
         send_close(
             socket,
             CLOSE_UNAUTHORIZED,
             "weak client public key",
             timeout,
+            trace,
         )
         .await?;
         return Ok(());
@@ -426,22 +501,32 @@ async fn run_session(
         desktop_nonce,
         context: hello.context.clone(),
     };
-    send_message(socket, Message::Text(ready.to_json().to_string()), timeout).await?;
+    let ready_json = ready.to_json().to_string();
+    let ready_bytes = ready_json.len();
+    send_message(socket, Message::Text(ready_json), timeout).await?;
+    trace.e2ee("e2ee_ready", ready_bytes);
+    trace.stage("ready", "sent");
 
     let mut inbound = 0u64;
     let mut outbound = 0u64;
-    let Some(session) = authenticate(socket, shared, &keys, &mut inbound, &mut outbound).await?
+    let Some(session) =
+        authenticate(socket, shared, &keys, &mut inbound, &mut outbound, trace).await?
     else {
         // One source guessing tokens is what the limiter is for: count the
         // attempt, then close. Ten inside a minute and the next connection is
         // refused before the hello.
         shared.auth_limits.record_failure(peer_ip);
-        send_close(socket, CLOSE_UNAUTHORIZED, "unauthorized", timeout).await?;
+        trace.stage("auth", "failed");
+        send_close(socket, CLOSE_UNAUTHORIZED, "unauthorized", timeout, trace).await?;
         return Ok(());
     };
     shared.auth_limits.record_success(peer_ip);
+    trace.stage("auth", "ok");
 
-    request_loop(socket, shared, &keys, inbound, outbound, &session, peer_ip).await
+    request_loop(
+        socket, shared, &keys, inbound, outbound, &session, peer_ip, trace,
+    )
+    .await
 }
 
 /// Read the sealed `e2ee_auth`, verify it, and send the sealed reply.
@@ -459,10 +544,12 @@ async fn authenticate(
     keys: &SessionKeys,
     inbound: &mut u64,
     outbound: &mut u64,
+    trace: &WireTrace,
 ) -> io::Result<Option<SessionAuth>> {
     let Some(message) = receive_message(socket, shared.handshake_timeout).await? else {
         return Ok(None);
     };
+    trace.e2ee("e2ee_auth", message.len());
     // The sealed auth frame is also pre-auth: apply the same 16 KiB cap the
     // upgrade-time message limit cannot re-apply mid-stream.
     if message.len() > PRE_AUTH_MAX_BYTES {
@@ -474,6 +561,7 @@ async fn authenticate(
                 "refused an oversized pre-auth auth frame"
             );
         }
+        trace.stage_reason("auth", "refused", "auth frame too large");
         return Ok(None);
     }
     let sealed = match message {
@@ -492,6 +580,7 @@ async fn authenticate(
             outbound,
             "auth frame is not canonical base64",
             shared.write_timeout,
+            trace,
         )
         .await?;
         return Ok(None);
@@ -511,6 +600,7 @@ async fn authenticate(
             outbound,
             "auth frame did not decrypt",
             shared.write_timeout,
+            trace,
         )
         .await?;
         return Ok(None);
@@ -526,6 +616,7 @@ async fn authenticate(
             outbound,
             "malformed e2ee_auth",
             shared.write_timeout,
+            trace,
         )
         .await?;
         return Ok(None);
@@ -537,6 +628,7 @@ async fn authenticate(
             outbound,
             "transcript mismatch",
             shared.write_timeout,
+            trace,
         )
         .await?;
         return Ok(None);
@@ -545,7 +637,7 @@ async fn authenticate(
     match verify_credential(shared, keys, auth.credential.clone()).await {
         Some(device_id) => {
             let reply = e2ee::authenticated_reply(&keys.transcript_hash).to_string();
-            send_sealed_text(socket, keys, outbound, &reply, shared.write_timeout).await?;
+            send_sealed_text(socket, keys, outbound, &reply, shared.write_timeout, trace).await?;
             Ok(Some(SessionAuth {
                 device_id,
                 credential: auth.credential,
@@ -558,6 +650,7 @@ async fn authenticate(
                 outbound,
                 "unknown device credential",
                 shared.write_timeout,
+                trace,
             )
             .await?;
             Ok(None)
@@ -644,16 +737,19 @@ async fn reject_auth(
     outbound: &mut u64,
     reason: &str,
     timeout: Duration,
+    trace: &WireTrace,
 ) -> io::Result<()> {
     let (should_log, suppressed) = logs().auth_failure.check(std::time::Instant::now());
     if should_log {
         tracing::info!(reason, suppressed, "rejected E2EE authentication");
     }
+    trace.stage_reason("auth", "rejected", reason);
     let reply = e2ee::auth_rejection(codes::UNAUTHORIZED, reason).to_string();
-    send_sealed_text(socket, keys, outbound, &reply, timeout).await
+    send_sealed_text(socket, keys, outbound, &reply, timeout, trace).await
 }
 
 /// Serve sealed RPC frames until the peer closes or fails too often.
+#[allow(clippy::too_many_arguments)] // socket, shared, keys, counters, payload, session, peer, trace
 async fn request_loop(
     socket: &mut WebSocketStream<TcpStream>,
     shared: &Shared,
@@ -662,6 +758,7 @@ async fn request_loop(
     mut outbound: u64,
     session: &SessionAuth,
     peer_ip: IpAddr,
+    trace: &WireTrace,
 ) -> io::Result<()> {
     let mut failures = 0u32;
     // A quiet session still holds a permit and a live credential, so re-check
@@ -684,26 +781,34 @@ async fn request_loop(
             biased;
             _ = reauth.tick() => {
                 if !revalidate_session(shared, keys, session).await {
-                    return close_credential_expired(socket, shared.write_timeout).await;
+                    return close_credential_expired(socket, shared.write_timeout, trace).await;
                 }
                 continue;
             }
             received = socket.next() => match received {
                 Some(Ok(message)) => message,
                 Some(Err(error)) => return Err(io::Error::other(error)),
-                None => return Ok(()),
+                None => {
+                    trace.close("client", 1005, "no close frame");
+                    return Ok(());
+                }
             },
-            () = tokio::time::sleep_until(idle_deadline) => return Ok(()),
+            () = tokio::time::sleep_until(idle_deadline) => {
+                trace.close("server", 1000, "idle timeout");
+                return Ok(());
+            }
         };
         // Only a frame from the peer counts as activity, exactly as before: a
         // Ping/Pong or a control frame that arrived is still a live peer.
         last_activity = Instant::now();
         let payload = match message {
             Message::Text(text) => {
+                trace.frame_in("text", text.len());
                 let Some(bytes) = decode_canonical_base64(&text) else {
+                    trace.frame_note("undecryptable", text.len());
                     failures += 1;
                     if failures >= MAX_DECRYPT_FAILURES {
-                        return close_after_failures(socket, shared.write_timeout).await;
+                        return close_after_failures(socket, shared.write_timeout, trace).await;
                     }
                     continue;
                 };
@@ -717,37 +822,51 @@ async fn request_loop(
                 ) {
                     Some(payload) => payload,
                     None => {
+                        trace.frame_note("undecryptable", text.len());
                         failures += 1;
                         if failures >= MAX_DECRYPT_FAILURES {
-                            return close_after_failures(socket, shared.write_timeout).await;
+                            return close_after_failures(socket, shared.write_timeout, trace).await;
                         }
                         continue;
                     }
                 }
             }
-            Message::Binary(bytes) => match e2ee::open_frame(
-                &keys.mobile_to_desktop,
-                &keys.session_id,
-                DIRECTION_MOBILE_TO_DESKTOP,
-                KIND_BINARY,
-                inbound,
-                &bytes,
-            ) {
-                Some(payload) => payload,
-                None => {
-                    failures += 1;
-                    if failures >= MAX_DECRYPT_FAILURES {
-                        return close_after_failures(socket, shared.write_timeout).await;
+            Message::Binary(bytes) => {
+                trace.frame_in("binary", bytes.len());
+                match e2ee::open_frame(
+                    &keys.mobile_to_desktop,
+                    &keys.session_id,
+                    DIRECTION_MOBILE_TO_DESKTOP,
+                    KIND_BINARY,
+                    inbound,
+                    &bytes,
+                ) {
+                    Some(payload) => payload,
+                    None => {
+                        trace.frame_note("undecryptable", bytes.len());
+                        failures += 1;
+                        if failures >= MAX_DECRYPT_FAILURES {
+                            return close_after_failures(socket, shared.write_timeout, trace).await;
+                        }
+                        continue;
                     }
-                    continue;
                 }
-            },
+            }
             Message::Ping(payload) => {
+                trace.frame_in("ping", payload.len());
                 send_message(socket, Message::Pong(payload), shared.write_timeout).await?;
                 continue;
             }
-            Message::Pong(_) => continue,
+            Message::Pong(payload) => {
+                trace.frame_in("pong", payload.len());
+                continue;
+            }
             Message::Close(frame) => {
+                trace.frame_in("close", 0);
+                match &frame {
+                    Some(frame) => trace.close("client", u16::from(frame.code), &frame.reason),
+                    None => trace.close("client", 1005, ""),
+                }
                 send_message(socket, Message::Close(frame), shared.write_timeout).await?;
                 return Ok(());
             }
@@ -769,8 +888,10 @@ async fn request_loop(
                 &mut outbound,
                 &reply.to_line(),
                 shared.write_timeout,
+                trace,
             )
             .await?;
+            trace.close("server", 1009, "request over the transport limit");
             return Ok(());
         }
         // Authentication is not a one-time decision: the same registry read is
@@ -778,7 +899,7 @@ async fn request_loop(
         // revoked, exchanged, expired or rotated away cannot answer even once
         // after the change.
         if !revalidate_session(shared, keys, session).await {
-            return close_credential_expired(socket, shared.write_timeout).await;
+            return close_credential_expired(socket, shared.write_timeout, trace).await;
         }
         dispatch(
             socket,
@@ -788,6 +909,7 @@ async fn request_loop(
             &payload,
             session,
             peer_ip,
+            trace,
         )
         .await?;
         // A handler can legitimately run longer than `idle_timeout` (`check
@@ -802,12 +924,14 @@ async fn request_loop(
 async fn close_credential_expired(
     socket: &mut WebSocketStream<TcpStream>,
     timeout: Duration,
+    trace: &WireTrace,
 ) -> io::Result<()> {
     send_close(
         socket,
         CLOSE_UNAUTHORIZED,
         "the device credential is no longer valid",
         timeout,
+        trace,
     )
     .await
 }
@@ -815,6 +939,7 @@ async fn close_credential_expired(
 async fn close_after_failures(
     socket: &mut WebSocketStream<TcpStream>,
     timeout: Duration,
+    trace: &WireTrace,
 ) -> io::Result<()> {
     let (should_log, suppressed) = logs().bad_frame.check(std::time::Instant::now());
     if should_log {
@@ -828,11 +953,13 @@ async fn close_after_failures(
         CLOSE_DECRYPT_FAILURES,
         "too many undecryptable frames",
         timeout,
+        trace,
     )
     .await
 }
 
 /// Run one decrypted request through the shared registry, sealing the reply.
+#[allow(clippy::too_many_arguments)] // socket, shared, keys, counters, payload, session, peer, trace
 async fn dispatch(
     socket: &mut WebSocketStream<TcpStream>,
     shared: &Shared,
@@ -841,9 +968,11 @@ async fn dispatch(
     payload: &[u8],
     session: &SessionAuth,
     peer_ip: IpAddr,
+    trace: &WireTrace,
 ) -> io::Result<()> {
     match frame::parse_frame(payload) {
         ParsedFrame::Reject { id, error } => {
+            trace.rejected_frame(&id, &error.code);
             let reply = Response::failure(id, error, &shared.info.runtime_id);
             send_sealed_text(
                 socket,
@@ -851,6 +980,7 @@ async fn dispatch(
                 outbound,
                 &reply.to_line(),
                 shared.write_timeout,
+                trace,
             )
             .await
         }
@@ -860,7 +990,9 @@ async fn dispatch(
             let envelope = crate::registry::OrchestrationEnvelope::from_extra(&request.extra);
             let context = CallContext::remote(&session.device_id).with_orchestration(envelope);
             let method = request.method;
+            trace.request(&request.id, &method, request.params.as_ref());
             let Some(handler) = shared.registry.call_from(&context, &method, request.params) else {
+                trace.unsupported(&request.id, &method);
                 let error = RpcError::new(
                     codes::METHOD_NOT_FOUND,
                     format!("Method {method} is not supported by orca-rs"),
@@ -872,10 +1004,13 @@ async fn dispatch(
                     outbound,
                     &reply.to_line(),
                     shared.write_timeout,
+                    trace,
                 )
                 .await;
             };
 
+            let started = Instant::now();
+            let subscription = subscription_state(&method);
             let mut task = tokio::spawn(handler);
             let interval = shared.server.keepalive_interval;
             let mut ticker = interval_at(Instant::now() + interval, interval);
@@ -915,7 +1050,23 @@ async fn dispatch(
                             // The exchange's own locked read refused a spent or
                             // revoked ticket. Nothing was registered, so do not
                             // answer on the dead session.
-                            return close_credential_expired(socket, shared.write_timeout).await;
+                            trace.response(
+                                &request.id,
+                                &method,
+                                &result,
+                                started.elapsed().as_millis(),
+                            );
+                            return close_credential_expired(socket, shared.write_timeout, trace)
+                                .await;
+                        }
+                        trace.response(
+                            &request.id,
+                            &method,
+                            &result,
+                            started.elapsed().as_millis(),
+                        );
+                        if let (Some(state), Ok(_)) = (subscription, &result) {
+                            trace.subscription(state, &method, &request.id);
                         }
                         let reply = match result {
                             Ok(result) => Response::success(request.id, result, &shared.info.runtime_id),
@@ -927,6 +1078,7 @@ async fn dispatch(
                             outbound,
                             &reply.to_line(),
                             shared.write_timeout,
+                            trace,
                         )
                         .await?;
                         if reauth_failed {
@@ -934,7 +1086,8 @@ async fn dispatch(
                             // result; the old ticket is spent, so the session
                             // ends now and the client reconnects with the new
                             // token.
-                            return close_credential_expired(socket, shared.write_timeout).await;
+                            return close_credential_expired(socket, shared.write_timeout, trace)
+                                .await;
                         }
                         return Ok(());
                     }
@@ -946,6 +1099,7 @@ async fn dispatch(
                             outbound,
                             &keepalive,
                             shared.write_timeout,
+                            trace,
                         )
                         .await?;
                     }
@@ -973,7 +1127,8 @@ async fn dispatch(
                             // must not be sent on a session whose credential is
                             // gone.
                             task.abort();
-                            return close_credential_expired(socket, shared.write_timeout).await;
+                            return close_credential_expired(socket, shared.write_timeout, trace)
+                                .await;
                         }
                     }
                 }
@@ -988,6 +1143,7 @@ async fn send_sealed_text(
     outbound: &mut u64,
     text: &str,
     timeout: Duration,
+    trace: &WireTrace,
 ) -> io::Result<()> {
     let frame = e2ee::seal_frame(
         &keys.desktop_to_mobile,
@@ -1001,7 +1157,23 @@ async fn send_sealed_text(
         return Err(io::Error::other("could not seal an E2EE frame"));
     };
     *outbound += 1;
-    send_message(socket, Message::Text(STANDARD.encode(frame)), timeout).await
+    let sealed = STANDARD.encode(frame);
+    let bytes = sealed.len();
+    send_message(socket, Message::Text(sealed), timeout).await?;
+    trace.frame_out("text", bytes);
+    Ok(())
+}
+
+/// Classify a method that opens or closes a subscription, for the trace.
+fn subscription_state(method: &str) -> Option<&'static str> {
+    let lower = method.to_ascii_lowercase();
+    if lower.ends_with("unsubscribe") || lower.ends_with("unsubscribeall") {
+        Some("closed")
+    } else if lower.ends_with("subscribe") || lower.ends_with("subscribeall") {
+        Some("opened")
+    } else {
+        None
+    }
 }
 
 async fn send_message(
@@ -1023,7 +1195,9 @@ async fn send_close(
     code: u16,
     reason: &str,
     timeout: Duration,
+    trace: &WireTrace,
 ) -> io::Result<()> {
+    trace.close("server", code, reason);
     // A close frame's reason is capped at 123 bytes by the RFC; truncate on a
     // character boundary so a long validation message cannot break the close.
     let mut limit = reason.len().min(120);
