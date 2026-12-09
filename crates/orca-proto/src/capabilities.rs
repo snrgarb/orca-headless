@@ -7,7 +7,11 @@
 //! strings for the handlers they add.
 
 /// Capability strings this build really implements.
-pub const CAPABILITIES: &[&str] = &[];
+pub const CAPABILITIES: &[&str] = &[
+    // The stock CLI exchanges a pairing ticket for its lasting device token
+    // only when the host advertises this (`npt` in the CLI bundle).
+    "pairing.ticket-exchange.v1",
+];
 
 /// The capability list as the `status.get` result wants it.
 pub fn capabilities() -> Vec<String> {

@@ -11,6 +11,7 @@ pub mod handlers;
 pub mod host;
 pub mod ids;
 pub mod logging;
+pub mod pairing;
 pub mod registry;
 pub mod runtime;
 pub mod server;

@@ -12,9 +12,10 @@ use tokio::net::UnixListener;
 use crate::config::Config;
 use crate::host;
 use crate::ids;
+use crate::pairing::DeviceRegistry;
 use crate::registry::{HandlerContext, Registry};
 use crate::server::{RuntimeInfo, Server};
-use crate::websocket::device_auth::{DeviceAuth, FileDeviceAuth};
+use crate::websocket::device_auth::DeviceAuth;
 use crate::websocket::e2ee::E2eeKeypair;
 use crate::websocket::source::SourcePolicy;
 use crate::websocket::{WebSocketServer, WebSocketSettings};
@@ -153,7 +154,7 @@ async fn start_websocket(
     let (listener, local) = WebSocketServer::bind(listen)
         .await
         .with_context(|| format!("bind the WebSocket listener on {listen}"))?;
-    let auth: Arc<dyn DeviceAuth> = Arc::new(FileDeviceAuth::new(data_dir));
+    let auth: Arc<dyn DeviceAuth> = Arc::new(DeviceRegistry::new(data_dir));
     let server = WebSocketServer::new(
         info.clone(),
         registry.clone(),

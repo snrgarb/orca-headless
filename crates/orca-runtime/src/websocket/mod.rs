@@ -7,6 +7,7 @@
 
 pub mod device_auth;
 pub mod e2ee;
+pub mod limits;
 pub mod source;
 
 use std::future::Future;
@@ -30,7 +31,7 @@ use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 use zeroize::Zeroizing;
 
 use crate::frame::{self, ParsedFrame};
-use crate::registry::Registry;
+use crate::registry::{CallContext, Registry};
 use crate::server::{RuntimeInfo, ServerConfig};
 
 use self::device_auth::DeviceAuth;
@@ -38,6 +39,7 @@ use self::e2ee::{
     decode_canonical_base64, Credential, E2eeKeypair, SessionKeys, DIRECTION_DESKTOP_TO_MOBILE,
     DIRECTION_MOBILE_TO_DESKTOP, KIND_BINARY, KIND_TEXT,
 };
+use self::limits::{AuthFailureLimiter, WebSocketLogs};
 use self::source::SourcePolicy;
 
 /// Close code for an unauthenticated or refused connection.
@@ -56,14 +58,19 @@ pub const MAX_DECRYPT_FAILURES: u32 = 5;
 pub const PRE_AUTH_MAX_BYTES: usize = 16 * 1024;
 /// Wire cap for one inbound WebSocket message, set at upgrade time.
 ///
-/// The request cap is 1 MiB (`DEFAULT_MAX_REQUEST_BYTES`) and this adds 64 KiB
-/// of slack, so the worst case while unauthenticated is one buffered message of
-/// ~1.06 MiB per connection, bounded by `max_connections` (64 by default):
-/// about 68 MiB, instead of the previous 4 MiB per connection (256 MiB). A
-/// message over this cap is a tungstenite protocol error and the connection is
-/// closed; the 16 KiB [`PRE_AUTH_MAX_BYTES`] check still bounds a parsed hello
-/// or auth frame.
-pub const PRE_AUTH_WIRE_MAX_BYTES: usize = 1024 * 1024 + 64 * 1024;
+/// The stock CLI seals **every** request and sends it as a base64 text frame, so
+/// the bytes on the wire are `ceil(4/3 × (request + 42))`: a full 1 MiB request
+/// becomes about 1.33 MiB, and base64's final padding block plus the sealed
+/// header push the real figure to roughly 1.36 MiB. This cap is 1.5 MiB, so a
+/// maximum-size request always fits inside the header, whatever framing the
+/// client chooses.
+///
+/// The worst case while unauthenticated is one buffered message of 1.5 MiB per
+/// connection, bounded by `max_connections` (64 by default): about 96 MiB,
+/// instead of 4 MiB per connection (256 MiB). A message over this cap is a
+/// tungstenite protocol error and the connection is closed; the 16 KiB
+/// [`PRE_AUTH_MAX_BYTES`] check still bounds a parsed hello or auth frame.
+pub const PRE_AUTH_WIRE_MAX_BYTES: usize = 1024 * 1024 + 512 * 1024;
 /// Default cap on concurrent WebSocket connections (pre-auth hardening).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Concurrent refusal paths allowed at once. Refused peers never take a main
@@ -113,6 +120,15 @@ struct Shared {
     idle_timeout: Duration,
     write_timeout: Duration,
     max_connections: usize,
+    /// Failed-authentication budget per source address.
+    auth_limits: AuthFailureLimiter,
+}
+
+/// The process-wide log gates: a peer that connects in a loop must not be able
+/// to write one warning per attempt.
+fn logs() -> &'static WebSocketLogs {
+    static LOGS: std::sync::OnceLock<WebSocketLogs> = std::sync::OnceLock::new();
+    LOGS.get_or_init(WebSocketLogs::default)
 }
 
 /// A WebSocket transport sharing the runtime's handler registry.
@@ -141,6 +157,7 @@ impl WebSocketServer {
                 idle_timeout: settings.idle_timeout,
                 write_timeout: settings.write_timeout,
                 max_connections: settings.max_connections,
+                auth_limits: AuthFailureLimiter::default(),
             }),
         }
     }
@@ -198,32 +215,48 @@ async fn serve_connection(
     permits: &Arc<Semaphore>,
     refused: &Arc<Semaphore>,
 ) {
-    if shared.policy.refuses(peer_ip) {
+    // Two reasons to refuse before any hello byte is read: D6's source policy,
+    // and a source that already burnt its failed-authentication budget.
+    let reason = if shared.policy.refuses(peer_ip) {
+        Some("source address refused")
+    } else if shared.auth_limits.blocked_for(peer_ip).is_some() {
+        Some("too many failed authentication attempts")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
         let Ok(_permit) = Arc::clone(refused).try_acquire_owned() else {
-            tracing::warn!(
-                peer = %peer_ip,
-                max = DEFAULT_REFUSED_CONNECTIONS,
-                "refused a WebSocket connection over the refusal budget"
-            );
+            let (should_log, suppressed) = logs().refused_source.check(std::time::Instant::now());
+            if should_log {
+                tracing::warn!(
+                    suppressed,
+                    max = DEFAULT_REFUSED_CONNECTIONS,
+                    "refused a WebSocket connection over the refusal budget"
+                );
+            }
             drop(stream);
             return;
         };
-        refuse_connection(stream, peer_ip).await;
+        refuse_connection(stream, peer_ip, reason).await;
         return;
     }
 
     let Ok(_permit) = Arc::clone(permits).try_acquire_owned() else {
-        tracing::warn!(
-            peer = %peer_ip,
-            max = shared.max_connections,
-            "refused a WebSocket connection over the concurrency cap"
-        );
+        let (should_log, suppressed) = logs().over_cap.check(std::time::Instant::now());
+        if should_log {
+            tracing::warn!(
+                suppressed,
+                peer = %peer_ip,
+                max = shared.max_connections,
+                "refused a WebSocket connection over the concurrency cap"
+            );
+        }
         // Dropping the stream closes it before the upgrade, so nothing is
         // buffered or queued.
         drop(stream);
         return;
     };
-    handle_connection(stream, shared).await;
+    handle_connection(stream, shared, peer_ip).await;
 }
 
 fn is_transient(error: &io::Error) -> bool {
@@ -243,8 +276,8 @@ fn is_transient(error: &io::Error) -> bool {
 /// evaluated before any hello byte is read or parsed. The whole path is capped
 /// by [`REFUSED_TIMEOUT`] so a peer that stalls the upgrade cannot hold the
 /// small refusal budget for long.
-async fn refuse_connection(stream: TcpStream, peer_ip: IpAddr) {
-    tracing::debug!(%peer_ip, "refused a public WebSocket source");
+async fn refuse_connection(stream: TcpStream, peer_ip: IpAddr, reason: &'static str) {
+    tracing::debug!(%peer_ip, reason, "refused a WebSocket connection");
     let refusal = async {
         let config = WebSocketConfig {
             // A refused peer only needs the upgrade to receive the 4001 close;
@@ -256,18 +289,12 @@ async fn refuse_connection(stream: TcpStream, peer_ip: IpAddr) {
         let Ok(mut socket) = accept_async_with_config(stream, Some(config)).await else {
             return;
         };
-        let _ = send_close(
-            &mut socket,
-            CLOSE_UNAUTHORIZED,
-            "source address refused",
-            WRITE_TIMEOUT,
-        )
-        .await;
+        let _ = send_close(&mut socket, CLOSE_UNAUTHORIZED, reason, WRITE_TIMEOUT).await;
     };
     let _ = tokio::time::timeout(REFUSED_TIMEOUT, refusal).await;
 }
 
-async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
+async fn handle_connection(stream: TcpStream, shared: Arc<Shared>, peer_ip: IpAddr) {
     // The handshake timeout also bounds the WebSocket upgrade, so a peer that
     // opens TCP and stalls before completing the upgrade cannot pin a slot.
     // The upgrade-time wire cap is fixed here (tungstenite cannot raise it after
@@ -286,7 +313,7 @@ async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
         return;
     };
 
-    match run_session(&mut socket, &shared).await {
+    match run_session(&mut socket, &shared, peer_ip).await {
         Ok(()) => {
             // The peer may already be gone or have stopped reading. A graceful
             // close waits on the peer (and writes into a full send queue), so
@@ -303,14 +330,18 @@ async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
 }
 
 /// The handshake and the request loop. Returns after sending a close frame.
-async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -> io::Result<()> {
+async fn run_session(
+    socket: &mut WebSocketStream<TcpStream>,
+    shared: &Shared,
+    peer_ip: IpAddr,
+) -> io::Result<()> {
     let timeout = shared.write_timeout;
     let Some(message) = receive_message(socket, shared.handshake_timeout).await? else {
         send_close(socket, CLOSE_UNAUTHORIZED, "handshake timed out", timeout).await?;
         return Ok(());
     };
     if message.len() > PRE_AUTH_MAX_BYTES {
-        tracing::warn!(bytes = message.len(), "refused an oversized pre-auth hello");
+        tracing::debug!(bytes = message.len(), "refused an oversized pre-auth hello");
         send_close(
             socket,
             CLOSE_UNAUTHORIZED,
@@ -327,7 +358,7 @@ async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -
     let hello = match e2ee::validate_hello(&hello_value) {
         Ok(hello) => hello,
         Err(reason) => {
-            tracing::info!(reason, "refused the E2EE hello");
+            tracing::debug!(reason, "refused the E2EE hello");
             send_close(socket, CLOSE_UNAUTHORIZED, &reason, timeout).await?;
             return Ok(());
         }
@@ -338,7 +369,7 @@ async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -
     // `shared_key` returns a `Zeroizing` buffer so the caller's copy is wiped
     // when the schedule is derived (a plain `[u8; 32]` is `Copy`).
     let Some(shared_secret) = shared.keypair.shared_key(&hello.client_public_key) else {
-        tracing::warn!("refused a non-contributory client public key");
+        tracing::debug!("refused a non-contributory client public key");
         send_close(
             socket,
             CLOSE_UNAUTHORIZED,
@@ -373,44 +404,55 @@ async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -
 
     let mut inbound = 0u64;
     let mut outbound = 0u64;
-    if !authenticate(socket, shared, &keys, &mut inbound, &mut outbound).await? {
+    let Some(device_id) = authenticate(socket, shared, &keys, &mut inbound, &mut outbound).await?
+    else {
+        // One source guessing tokens is what the limiter is for: count the
+        // attempt, then close. Ten inside a minute and the next connection is
+        // refused before the hello.
+        shared.auth_limits.record_failure(peer_ip);
         send_close(socket, CLOSE_UNAUTHORIZED, "unauthorized", timeout).await?;
         return Ok(());
-    }
+    };
+    shared.auth_limits.record_success(peer_ip);
 
-    request_loop(socket, shared, &keys, inbound, outbound).await
+    request_loop(socket, shared, &keys, inbound, outbound, &device_id).await
 }
 
 /// Read the sealed `e2ee_auth`, verify it, and send the sealed reply.
 ///
-/// Returns `Ok(false)` when the credentials are wrong; the caller closes with
-/// 4001. A frame that cannot be decrypted is treated the same way: the
-/// handshake is not yet a session, so there is nothing to rate-limit.
+/// Returns `Ok(None)` when the credentials are wrong or the frame never arrived;
+/// the caller counts that as a failed attempt and closes with 4001. A frame that
+/// cannot be decrypted is treated the same way: the handshake is not yet a
+/// session, so there is nothing else to rate-limit.
 async fn authenticate(
     socket: &mut WebSocketStream<TcpStream>,
     shared: &Shared,
     keys: &SessionKeys,
     inbound: &mut u64,
     outbound: &mut u64,
-) -> io::Result<bool> {
+) -> io::Result<Option<String>> {
     let Some(message) = receive_message(socket, shared.handshake_timeout).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     // The sealed auth frame is also pre-auth: apply the same 16 KiB cap the
     // upgrade-time message limit cannot re-apply mid-stream.
     if message.len() > PRE_AUTH_MAX_BYTES {
-        tracing::warn!(
-            bytes = message.len(),
-            "refused an oversized pre-auth auth frame"
-        );
-        return Ok(false);
+        let (should_log, suppressed) = logs().over_cap.check(std::time::Instant::now());
+        if should_log {
+            tracing::warn!(
+                bytes = message.len(),
+                suppressed,
+                "refused an oversized pre-auth auth frame"
+            );
+        }
+        return Ok(None);
     }
     let sealed = match message {
         Message::Text(text) => decode_canonical_base64(&text),
         Message::Binary(bytes) => Some(bytes),
         Message::Ping(payload) => {
             send_message(socket, Message::Pong(payload), shared.write_timeout).await?;
-            return Ok(false);
+            return Ok(None);
         }
         _ => None,
     };
@@ -423,7 +465,7 @@ async fn authenticate(
             shared.write_timeout,
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     };
     let Some(payload) = e2ee::open_frame(
         &keys.mobile_to_desktop,
@@ -442,7 +484,7 @@ async fn authenticate(
             shared.write_timeout,
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     };
     *inbound += 1;
 
@@ -457,7 +499,7 @@ async fn authenticate(
             shared.write_timeout,
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     };
     if !constant_time_equal(&auth.transcript_hash, &keys.transcript_hash) {
         reject_auth(
@@ -468,25 +510,27 @@ async fn authenticate(
             shared.write_timeout,
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     }
 
-    let ok = verify_credential(shared, keys, auth.credential).await;
-    if !ok {
-        reject_auth(
-            socket,
-            keys,
-            outbound,
-            "unknown device credential",
-            shared.write_timeout,
-        )
-        .await?;
-        return Ok(false);
+    match verify_credential(shared, keys, auth.credential).await {
+        Some(device_id) => {
+            let reply = e2ee::authenticated_reply(&keys.transcript_hash).to_string();
+            send_sealed_text(socket, keys, outbound, &reply, shared.write_timeout).await?;
+            Ok(Some(device_id))
+        }
+        None => {
+            reject_auth(
+                socket,
+                keys,
+                outbound,
+                "unknown device credential",
+                shared.write_timeout,
+            )
+            .await?;
+            Ok(None)
+        }
     }
-
-    let reply = e2ee::authenticated_reply(&keys.transcript_hash).to_string();
-    send_sealed_text(socket, keys, outbound, &reply, shared.write_timeout).await?;
-    Ok(true)
 }
 
 /// Verify a token or proof off the async executor.
@@ -494,13 +538,17 @@ async fn authenticate(
 /// The file-backed registry reads and parses `orca-devices.json` on every
 /// attempt (deliberately, so a revoked token is refused on the next attempt),
 /// so it must not run on a runtime worker thread.
-async fn verify_credential(shared: &Shared, keys: &SessionKeys, credential: Credential) -> bool {
+async fn verify_credential(
+    shared: &Shared,
+    keys: &SessionKeys,
+    credential: Credential,
+) -> Option<String> {
     let auth = Arc::clone(&shared.auth);
-    match credential {
+    let verified = match credential {
         Credential::Token(token) => {
             tokio::task::spawn_blocking(move || auth.verify_token(token.as_str()))
                 .await
-                .unwrap_or(false)
+                .unwrap_or(None)
         }
         Credential::Proof {
             device_id,
@@ -509,9 +557,16 @@ async fn verify_credential(shared: &Shared, keys: &SessionKeys, credential: Cred
             let message = e2ee::device_proof_message("auth", &keys.transcript_hash);
             tokio::task::spawn_blocking(move || auth.verify_proof(&device_id, &message, &signature))
                 .await
-                .unwrap_or(false)
+                .unwrap_or(None)
         }
+    };
+    if let Some(device_id) = verified.as_ref() {
+        let auth = Arc::clone(&shared.auth);
+        let device_id = device_id.clone();
+        // Best-effort: a failure to record `lastSeenAt` never denies a session.
+        let _ = tokio::task::spawn_blocking(move || auth.note_authentication(&device_id)).await;
     }
+    verified
 }
 
 async fn reject_auth(
@@ -521,7 +576,10 @@ async fn reject_auth(
     reason: &str,
     timeout: Duration,
 ) -> io::Result<()> {
-    tracing::info!(reason, "rejected E2EE authentication");
+    let (should_log, suppressed) = logs().auth_failure.check(std::time::Instant::now());
+    if should_log {
+        tracing::info!(reason, suppressed, "rejected E2EE authentication");
+    }
     let reply = e2ee::auth_rejection(codes::UNAUTHORIZED, reason).to_string();
     send_sealed_text(socket, keys, outbound, &reply, timeout).await
 }
@@ -533,6 +591,7 @@ async fn request_loop(
     keys: &SessionKeys,
     mut inbound: u64,
     mut outbound: u64,
+    device_id: &str,
 ) -> io::Result<()> {
     let mut failures = 0u32;
     loop {
@@ -616,7 +675,7 @@ async fn request_loop(
             .await?;
             return Ok(());
         }
-        dispatch(socket, shared, keys, &mut outbound, &payload).await?;
+        dispatch(socket, shared, keys, &mut outbound, &payload, device_id).await?;
     }
 }
 
@@ -624,7 +683,13 @@ async fn close_after_failures(
     socket: &mut WebSocketStream<TcpStream>,
     timeout: Duration,
 ) -> io::Result<()> {
-    tracing::warn!("closing a WebSocket session after too many bad frames");
+    let (should_log, suppressed) = logs().bad_frame.check(std::time::Instant::now());
+    if should_log {
+        tracing::warn!(
+            suppressed,
+            "closing a WebSocket session after too many bad frames"
+        );
+    }
     send_close(
         socket,
         CLOSE_DECRYPT_FAILURES,
@@ -641,6 +706,7 @@ async fn dispatch(
     keys: &SessionKeys,
     outbound: &mut u64,
     payload: &[u8],
+    device_id: &str,
 ) -> io::Result<()> {
     match frame::parse_frame(payload) {
         ParsedFrame::Reject { id, error } => {
@@ -657,7 +723,12 @@ async fn dispatch(
         ParsedFrame::Request(request) => {
             // `authToken` in the envelope is ignored here: the device is
             // authenticated by the E2EE session, not by the local token.
-            let Some(handler) = shared.registry.call(&request.method, request.params) else {
+            let context = CallContext::remote(device_id);
+            let Some(handler) =
+                shared
+                    .registry
+                    .call_from(&context, &request.method, request.params)
+            else {
                 let error = RpcError::new(
                     codes::METHOD_NOT_FOUND,
                     format!("Method {} is not supported by orca-rs", request.method),

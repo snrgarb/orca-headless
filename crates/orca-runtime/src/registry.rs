@@ -1,6 +1,6 @@
 //! The handler registry and the context handlers receive.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,7 +11,60 @@ use serde_json::Value;
 use crate::handlers;
 
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send + 'static>>;
-type HandlerFn = dyn Fn(Option<Value>) -> HandlerFuture + Send + Sync;
+type HandlerFn = dyn Fn(CallContext, Option<Value>) -> HandlerFuture + Send + Sync;
+
+/// Which transport a request arrived on.
+///
+/// A method registered [`Visibility::LocalOnly`] is reachable only from the
+/// unix socket, whose caller proved it holds the runtime's local `authToken`.
+/// A paired device over the WebSocket transport never is: the pairing admin
+/// methods (`pairing.createOffer`, the `orcaRs.devices.*` RPCs) change who may
+/// connect, so a device that already connected must not be able to call them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    UnixSocket,
+    WebSocket,
+}
+
+/// Who is calling: the transport, and for a WebSocket session the device the
+/// E2EE credential resolved to.
+#[derive(Debug, Clone)]
+pub struct CallContext {
+    pub transport: Transport,
+    /// `Some(device_id)` once a WebSocket session completed `e2ee_auth`.
+    pub device_id: Option<String>,
+}
+
+impl CallContext {
+    /// The local unix-socket caller (the CLI holding the `authToken`).
+    pub fn local() -> Self {
+        Self {
+            transport: Transport::UnixSocket,
+            device_id: None,
+        }
+    }
+
+    /// An authenticated WebSocket device.
+    pub fn remote(device_id: impl Into<String>) -> Self {
+        Self {
+            transport: Transport::WebSocket,
+            device_id: Some(device_id.into()),
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.transport == Transport::UnixSocket
+    }
+}
+
+/// Whether a method is reachable from a paired device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    /// Reachable from either transport.
+    Any,
+    /// Reachable only from the local unix socket.
+    LocalOnly,
+}
 
 /// What a handler is allowed to know about the runtime it serves.
 #[derive(Debug, Clone)]
@@ -32,7 +85,8 @@ pub struct HandlerContext {
 /// OR-02.
 #[derive(Clone, Default)]
 pub struct Registry {
-    handlers: HashMap<String, Arc<HandlerFn>>,
+    handlers: std::collections::HashMap<String, Arc<HandlerFn>>,
+    local_only: HashSet<String>,
 }
 
 impl Registry {
@@ -47,25 +101,68 @@ impl Registry {
         registry.register("status.get", handlers::status::handler(context.clone()));
         handlers::repo::register(&mut registry, context);
         handlers::worktree::register(&mut registry, context);
+        handlers::pairing::register(&mut registry, context);
         registry
     }
 
+    /// Register a method whose handler ignores the caller. Existing families
+    /// use this; `Visibility::Any` is implied.
     pub fn register<F, Fut>(&mut self, method: impl Into<String>, handler: F)
     where
         F: Fn(Option<Value>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
     {
-        let handler: Arc<HandlerFn> = Arc::new(move |params| Box::pin(handler(params)));
+        let handler: Arc<HandlerFn> =
+            Arc::new(move |_context: CallContext, params| Box::pin(handler(params)));
         self.handlers.insert(method.into(), handler);
+    }
+
+    /// Register a method that needs to know who is calling.
+    pub fn register_scoped<F, Fut>(
+        &mut self,
+        method: impl Into<String>,
+        visibility: Visibility,
+        handler: F,
+    ) where
+        F: Fn(CallContext, Option<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
+    {
+        let method = method.into();
+        if visibility == Visibility::LocalOnly {
+            self.local_only.insert(method.clone());
+        }
+        let handler: Arc<HandlerFn> =
+            Arc::new(move |context: CallContext, params| Box::pin(handler(context, params)));
+        self.handlers.insert(method, handler);
     }
 
     pub fn contains(&self, method: &str) -> bool {
         self.handlers.contains_key(method)
     }
 
-    /// Call a method, or `None` when it is not implemented.
+    /// Call a method as the local unix-socket caller, or `None` when it is not
+    /// implemented.
     pub fn call(&self, method: &str, params: Option<Value>) -> Option<HandlerFuture> {
-        self.handlers.get(method).map(|handler| handler(params))
+        self.call_from(&CallContext::local(), method, params)
+    }
+
+    /// Call a method for a specific caller, hiding local-only methods from a
+    /// paired device.
+    ///
+    /// A hidden method answers exactly like an unimplemented one, so a device
+    /// cannot even learn that the pairing admin surface exists.
+    pub fn call_from(
+        &self,
+        context: &CallContext,
+        method: &str,
+        params: Option<Value>,
+    ) -> Option<HandlerFuture> {
+        if context.transport == Transport::WebSocket && self.local_only.contains(method) {
+            return None;
+        }
+        self.handlers
+            .get(method)
+            .map(|handler| handler(context.clone(), params))
     }
 }
 
@@ -108,5 +205,43 @@ mod tests {
         assert!(registry.contains("worktree.list"));
         assert!(!registry.contains("terminal.create"));
         assert!(registry.call("terminal.create", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn local_only_methods_are_invisible_to_a_paired_device() {
+        let mut registry = Registry::new();
+        registry.register_scoped(
+            "probe",
+            Visibility::LocalOnly,
+            |context, _params| async move { Ok(json!({"local": context.is_local()})) },
+        );
+
+        let local = registry
+            .call_from(&CallContext::local(), "probe", None)
+            .expect("the local caller reaches it")
+            .await
+            .expect("no error");
+        assert_eq!(local["local"], true);
+
+        assert!(
+            registry
+                .call_from(&CallContext::remote("dev-1"), "probe", None)
+                .is_none(),
+            "a paired device must not learn that a local-only method exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_handlers_see_the_calling_device() {
+        let mut registry = Registry::new();
+        registry.register_scoped("who", Visibility::Any, |context, _params| async move {
+            Ok(json!({"deviceId": context.device_id}))
+        });
+        let result = registry
+            .call_from(&CallContext::remote("dev-7"), "who", None)
+            .expect("registered")
+            .await
+            .expect("no error");
+        assert_eq!(result["deviceId"], "dev-7");
     }
 }

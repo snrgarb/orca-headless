@@ -11,8 +11,10 @@ use serde_json::{json, Value};
 use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
 use super::*;
+use crate::pairing::registry::{seed_device, DeviceRegistry};
 use crate::registry::HandlerContext;
-use crate::websocket::device_auth::{seed_device, FileDeviceAuth, SeededDeviceAuth};
+use crate::websocket::device_auth::SeededDeviceAuth;
+use crate::websocket::limits::AuthFailureLimiter;
 
 type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -47,6 +49,35 @@ fn shared(auth: Arc<dyn DeviceAuth>, policy: SourcePolicy) -> Arc<Shared> {
     shared_with_limit(auth, policy, 1024 * 1024)
 }
 
+/// Shared state whose handler registry uses a test-owned data folder, so
+/// pairing handlers read and write only that folder.
+fn shared_with_data(auth: Arc<dyn DeviceAuth>, data_dir: &std::path::Path) -> Arc<Shared> {
+    let data_dir = data_dir.to_path_buf();
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: Registry::with_builtin(&HandlerContext {
+            runtime_id: "rt-ws-test".into(),
+            machine_name: "testhost".into(),
+            app_version: orca_proto::APP_VERSION.into(),
+            capabilities: Vec::new(),
+            workspaces_dir: data_dir.join("workspaces"),
+            data_dir,
+        }),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        write_timeout: WRITE_TIMEOUT,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+        auth_limits: AuthFailureLimiter::default(),
+    })
+}
+
 fn shared_with_limit(
     auth: Arc<dyn DeviceAuth>,
     policy: SourcePolicy,
@@ -66,6 +97,7 @@ fn shared_with_limit(
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        auth_limits: AuthFailureLimiter::default(),
     })
 }
 
@@ -85,6 +117,7 @@ fn shared_with_cap(auth: Arc<dyn DeviceAuth>, max_connections: usize) -> Arc<Sha
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         write_timeout: WRITE_TIMEOUT,
         max_connections,
+        auth_limits: AuthFailureLimiter::default(),
     })
 }
 
@@ -104,6 +137,7 @@ fn shared_with_idle(auth: Arc<dyn DeviceAuth>, idle_timeout: Duration) -> Arc<Sh
         idle_timeout,
         write_timeout: WRITE_TIMEOUT,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        auth_limits: AuthFailureLimiter::default(),
     })
 }
 
@@ -123,6 +157,7 @@ fn shared_with_write_timeout(auth: Arc<dyn DeviceAuth>, write_timeout: Duration)
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         write_timeout,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        auth_limits: AuthFailureLimiter::default(),
     })
 }
 
@@ -617,7 +652,7 @@ async fn connections_over_the_cap_are_refused() {
 async fn an_empty_token_is_rejected_even_when_a_record_is_empty() {
     let dir = tempfile::tempdir().expect("temp dir");
     seed_device(dir.path(), "empty-device", Some(""), None).expect("seed");
-    let auth: Arc<dyn DeviceAuth> = Arc::new(FileDeviceAuth::new(dir.path()));
+    let auth: Arc<dyn DeviceAuth> = Arc::new(DeviceRegistry::new(dir.path()));
     let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
 
     let (_client, reply) = TestClient::connect(addr, token_auth(""))
@@ -883,8 +918,8 @@ async fn send_sealed_request(client: &mut TestClient, request: &Value, kind: u8)
     client.socket.send(message).await.expect("send request");
 }
 
-/// Requests at the wire cap must still dispatch after auth: the upgrade-time
-/// limit is smaller than the old 4 MiB but still fits a maximum-size message.
+/// A maximum-size request, in either framing, must dispatch after auth: the
+/// upgrade-time wire cap (1.5 MiB) has to cover base64 of a 1 MiB plaintext.
 #[tokio::test]
 async fn maximum_size_requests_still_fit_the_upgrade_cap() {
     let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
@@ -894,14 +929,22 @@ async fn maximum_size_requests_still_fit_the_upgrade_cap() {
         .expect("handshake");
     assert_eq!(reply["type"], "e2ee_authenticated");
 
-    // The stock CLI's text framing: sealing and base64 add ~82 bytes plus a
-    // third, so this request lands just under the ~1.06 MiB upgrade-time cap.
+    // The stock CLI's text framing: a full 1 MiB request is sealed and base64
+    // encoded, so the frame on the wire is about 1.4 MiB. The wire cap must be
+    // large enough for that, or a legitimate maximum-size request is refused
+    // before the runtime can answer `request_too_large`.
     let request = json!({
         "id": "full-size-text",
         "method": "status.get",
-        "params": {"pad": "x".repeat(800_000)},
+        "params": {"pad": "x".repeat(1_047_000)},
     });
-    assert!(request.to_string().len() < 1024 * 1024);
+    assert!(request.to_string().len() <= 1024 * 1024);
+    let plaintext = request.to_string().len();
+    let wire = (plaintext + 42).div_ceil(3) * 4;
+    assert!(
+        wire <= PRE_AUTH_WIRE_MAX_BYTES,
+        "a {plaintext} byte request needs {wire} wire bytes, cap is {PRE_AUTH_WIRE_MAX_BYTES}"
+    );
     send_sealed_request(&mut client, &request, KIND_TEXT).await;
     assert_eq!(client.read_reply().await["ok"], true);
 
@@ -917,5 +960,156 @@ async fn maximum_size_requests_still_fit_the_upgrade_cap() {
     send_sealed_request(&mut client, &request, KIND_BINARY).await;
     assert_eq!(client.read_reply().await["ok"], true);
 
+    task.abort();
+}
+
+/// The pairing admin surface is local-only: a paired device must not learn it
+/// exists, so it answers exactly like an unimplemented method.
+#[tokio::test]
+async fn pairing_admin_methods_are_hidden_from_a_paired_device() {
+    let dir = tempfile::tempdir().expect("temp");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_data(auth, dir.path())).await;
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    for method in [
+        "pairing.createOffer",
+        "orcaRs.devices.list",
+        "orcaRs.devices.revoke",
+    ] {
+        let request = json!({"id": method, "method": method, "params": {}});
+        send_sealed_request(&mut client, &request, KIND_TEXT).await;
+        let reply = client.read_reply().await;
+        assert_eq!(reply["ok"], false, "{method} must be hidden");
+        assert_eq!(reply["error"]["code"], "method_not_found");
+    }
+    task.abort();
+}
+
+/// The whole ticket flow over the real transport: authenticate with the
+/// ticket, exchange it for a lasting token, then connect with the new token.
+/// The old ticket must be dead immediately, and a second exchange refused.
+#[tokio::test]
+async fn a_ticket_can_be_exchanged_over_websocket_exactly_once() {
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data(auth, dir.path())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("handshake with the ticket");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let request = json!({
+        "id": "exchange",
+        "method": "pairing.exchangeTicket",
+        "params": {"deviceToken": "lasting-token-0001"},
+    });
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
+    let reply = client.read_reply().await;
+    assert_eq!(reply["ok"], true, "{reply}");
+
+    // A second exchange on the same session is refused, as is reconnecting
+    // with the spent ticket.
+    let request = json!({
+        "id": "again",
+        "method": "pairing.exchangeTicket",
+        "params": {"deviceToken": "lasting-token-0002"},
+    });
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
+    let reply = client.read_reply().await;
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], "unauthorized");
+
+    let (mut second, reply) = TestClient::connect(addr, token_auth("lasting-token-0001"))
+        .await
+        .expect("handshake with the lasting token");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let request = json!({"id": "status", "method": "status.get"});
+    send_sealed_request(&mut second, &request, KIND_TEXT).await;
+    assert_eq!(second.read_reply().await["ok"], true);
+
+    let (_, refused) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("a refused handshake still answers");
+    assert_eq!(
+        refused["type"], "e2ee_auth_error",
+        "the spent ticket must not authenticate"
+    );
+    task.abort();
+}
+
+/// Ten failed authentications inside one minute block the source before the
+/// next hello is read, so guessing costs the server nothing after the budget.
+#[tokio::test]
+async fn a_source_that_guesses_tokens_is_blocked_after_the_budget() {
+    use crate::websocket::limits::AUTH_FAILURE_LIMIT;
+
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+    for _ in 0..AUTH_FAILURE_LIMIT {
+        let (_, reply) = TestClient::connect(addr, token_auth("wrong-token"))
+            .await
+            .expect("the server answers a wrong credential");
+        assert_eq!(reply["type"], "e2ee_auth_error");
+    }
+    let refused = TestClient::connect(addr, token_auth("tok-abc")).await;
+    assert!(
+        refused.is_err(),
+        "a blocked source must be closed before the handshake"
+    );
+    task.abort();
+}
+
+/// Register a device key through the RPC, then authenticate with the Ed25519
+/// proof path OR-08 implemented: the key really round-trips through the
+/// registry file.
+#[tokio::test]
+async fn registering_a_device_key_enables_the_proof_handshake() {
+    use ed25519_dalek::SigningKey;
+
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let signing = SigningKey::from_bytes(&[31u8; 32]);
+    let public = STANDARD.encode(signing.verifying_key().to_bytes());
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data(auth, dir.path())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("handshake with the ticket");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    let request = json!({
+        "id": "register-key",
+        "method": "pairing.registerDeviceKey",
+        "params": {"publicKeyB64": public},
+    });
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
+    let reply = client.read_reply().await;
+    assert_eq!(reply["ok"], true, "{reply}");
+
+    let (mut proof_client, reply) = TestClient::connect(addr, |hash| {
+        let message = e2ee::device_proof_message("auth", hash);
+        let signature = signing.sign(&message);
+        json!({
+            "type": "e2ee_auth",
+            "v": 2,
+            "transcriptHashB64": STANDARD.encode(hash),
+            "deviceId": ticket.device_id,
+            "deviceProofB64": STANDARD.encode(signature.to_bytes()),
+        })
+    })
+    .await
+    .expect("proof handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    proof_client.send_request("proof-status").await;
+    assert_eq!(proof_client.read_reply().await["ok"], true);
     task.abort();
 }
