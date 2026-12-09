@@ -62,6 +62,11 @@ pub struct WebSocketSection {
     pub port: u16,
     /// D6: refuse public source addresses unless explicitly allowed.
     pub refuse_public: bool,
+    /// Hard cap on concurrent WebSocket connections (`0` is rejected).
+    pub max_connections: usize,
+    /// Address to publish in `orca-runtime.json` when `bind` is a wildcard.
+    /// Unset means loopback is published instead of `0.0.0.0`/`::`.
+    pub advertise: Option<String>,
 }
 
 impl Default for WebSocketSection {
@@ -70,6 +75,8 @@ impl Default for WebSocketSection {
             bind: DEFAULT_WEBSOCKET_BIND.to_owned(),
             port: DEFAULT_WEBSOCKET_PORT,
             refuse_public: true,
+            max_connections: crate::websocket::DEFAULT_MAX_CONNECTIONS,
+            advertise: None,
         }
     }
 }
@@ -112,6 +119,14 @@ impl FileConfig {
         validate_socket_name(&self.server.socket_name)?;
         if let Some(websocket) = &self.websocket {
             websocket.listen_addr()?;
+            if websocket.max_connections == 0 {
+                bail!("websocket.max_connections must be at least 1");
+            }
+            if let Some(advertise) = &websocket.advertise {
+                if advertise.trim().is_empty() {
+                    bail!("websocket.advertise must not be empty when set");
+                }
+            }
         }
         // Validate the logging level now so a typo fails at startup rather than
         // silently disabling logs.
@@ -288,6 +303,15 @@ mod tests {
         let mut config = FileConfig::default();
         config.logging.level = "loud".into();
         assert!(config.validate().is_err());
+
+        let config = FileConfig {
+            websocket: Some(WebSocketSection {
+                max_connections: 0,
+                ..WebSocketSection::default()
+            }),
+            ..FileConfig::default()
+        };
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -320,6 +344,8 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 6770))
         );
         assert!(websocket.refuse_public, "D6 default");
+        assert_eq!(websocket.max_connections, 64);
+        assert!(websocket.advertise.is_none());
 
         let config: FileConfig = toml::from_str(
             r#"

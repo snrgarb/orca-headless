@@ -6,6 +6,8 @@
 //! the trait implementation to the registry when OR-09 lands.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -34,7 +36,7 @@ struct DevicesFile {
     devices: Vec<DeviceRecord>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeviceRecord {
     device_id: String,
@@ -44,41 +46,78 @@ struct DeviceRecord {
     public_key_b64: Option<String>,
 }
 
+/// One cached read of the devices file, keyed by its mtime and length.
+#[derive(Debug)]
+struct CachedDevices {
+    key: (Option<SystemTime>, u64),
+    devices: Vec<DeviceRecord>,
+}
+
 /// A file-backed [`DeviceAuth`].
 ///
-/// The file is read per authentication attempt so a test or OR-09 can seed it
-/// while the runtime is running and a revoked device is not trusted until the
-/// next restart. A missing or malformed file denies everything (fail closed).
-#[derive(Debug, Clone)]
+/// The file is re-checked per authentication attempt so a test or OR-09 can
+/// seed it while the runtime is running and a revoked device is not trusted
+/// until the next restart. To keep that off the async executor's blocking path
+/// the parsed records are cached and only re-read when the file's (mtime,
+/// length) changes. A missing or malformed file denies everything (fail closed).
+#[derive(Debug)]
 pub struct FileDeviceAuth {
     path: PathBuf,
+    cache: Mutex<Option<CachedDevices>>,
 }
 
 impl FileDeviceAuth {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join(DEVICES_FILE_NAME),
+            cache: Mutex::new(None),
         }
     }
 
     fn records(&self) -> Vec<DeviceRecord> {
-        let Ok(raw) = std::fs::read(&self.path) else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<DevicesFile>(&raw)
+        let key = std::fs::metadata(&self.path)
+            .ok()
+            .map(|metadata| (metadata.modified().ok(), metadata.len()))
+            .unwrap_or((None, 0));
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.as_ref() {
+            if cached.key == key {
+                return cached.devices.clone();
+            }
+        }
+        let devices = std::fs::read(&self.path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<DevicesFile>(&raw).ok())
             .map(|file| file.devices)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        *cache = Some(CachedDevices {
+            key,
+            devices: devices.clone(),
+        });
+        devices
     }
 }
 
 impl DeviceAuth for FileDeviceAuth {
     fn verify_token(&self, token: &str) -> bool {
+        // An empty token must never authenticate, even if a record itself has
+        // an empty `deviceToken`. Otherwise "" would match "" and every client
+        // that sends no token gets in.
+        if token.is_empty() {
+            return false;
+        }
         let provided = token.as_bytes();
         let mut matched = 0u8;
         for record in self.records() {
             let Some(expected) = record.device_token else {
                 continue;
             };
+            if expected.is_empty() {
+                continue;
+            }
             // `ct_eq` is length-constant only; the loop still visits every
             // record so timing does not reveal which device matched.
             matched |= expected.as_bytes().ct_eq(provided).unwrap_u8();
@@ -193,6 +232,15 @@ mod tests {
         assert!(auth.verify_token("tok-abc"));
         assert!(!auth.verify_token("tok-abd"));
         assert!(!auth.verify_token(""));
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_record_token_never_authenticates() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        seed_device(dir.path(), "empty-device", Some(""), None)?;
+        let auth = FileDeviceAuth::new(dir.path());
+        assert!(!auth.verify_token(""), "an empty token must never match");
         Ok(())
     }
 

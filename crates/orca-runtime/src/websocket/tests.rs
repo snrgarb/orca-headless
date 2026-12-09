@@ -12,7 +12,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
 use super::*;
 use crate::registry::HandlerContext;
-use crate::websocket::device_auth::SeededDeviceAuth;
+use crate::websocket::device_auth::{seed_device, FileDeviceAuth, SeededDeviceAuth};
 
 type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -60,6 +60,25 @@ fn shared_with_limit(
         policy,
         handshake_timeout: Duration::from_secs(5),
         max_message_bytes: 1024 * 1024,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+    })
+}
+
+/// Shared state with an explicit connection cap, for the concurrency test.
+fn shared_with_cap(auth: Arc<dyn DeviceAuth>, max_connections: usize) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: registry(),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        max_message_bytes: 1024 * 1024,
+        max_connections,
     })
 }
 
@@ -156,8 +175,8 @@ impl TestClient {
             &desktop_nonce,
             &hello_parsed.context,
         );
-        let shared_key = client.shared_key(&desktop_public);
-        let keys = e2ee::derive_session_keys(&shared_key, &nonce, &desktop_nonce, &transcript);
+        let shared_key = client.shared_key(&desktop_public).ok_or("shared key")?;
+        let keys = e2ee::derive_session_keys(shared_key, &nonce, &desktop_nonce, &transcript);
 
         let auth = make_auth(&keys.transcript_hash);
         let frame = e2ee::seal_frame(
@@ -466,6 +485,101 @@ async fn a_request_over_the_transport_limit_is_refused() {
     let reply = client.read_reply().await;
     assert_eq!(reply["ok"], false);
     assert_eq!(reply["error"]["code"], "request_too_large");
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_all_zero_client_key_is_refused_before_e2ee_ready() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut socket, _) = connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    let hello = json!({
+        "type": "e2ee_hello",
+        "v": 2,
+        "clientPublicKeyB64": STANDARD.encode([0u8; 32]),
+        "clientNonceB64": STANDARD.encode([5u8; 32]),
+        "capabilities": {"framing": [2], "payloadKinds": ["text", "binary"]},
+        "context": {
+            "protocol": e2ee::PROTOCOL,
+            "initiator": "mobile",
+            "responder": "desktop",
+            "transport": "direct",
+        },
+    });
+    socket
+        .send(Message::Text(hello.to_string()))
+        .await
+        .expect("send an all-zero hello");
+
+    let first = next_message(&mut socket).await;
+    assert!(
+        matches!(first, Message::Close(_)),
+        "a weak key must never get e2ee_ready, got {first:?}"
+    );
+    assert_eq!(close_code(&first), Some(CLOSE_UNAUTHORIZED));
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_oversized_pre_auth_hello_is_refused() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut socket, _) = connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    // A valid hello padded with JSON whitespace: it parses, so only the 16 KiB
+    // pre-auth cap can reject it.
+    let hello = format!(
+        "{}{}",
+        hello_json(&E2eeKeypair::from_secret([4u8; 32]), &[5u8; 32]),
+        " ".repeat(PRE_AUTH_MAX_BYTES + 1)
+    );
+    socket
+        .send(Message::Text(hello))
+        .await
+        .expect("send an oversized hello");
+
+    let close = next_message(&mut socket).await;
+    assert_eq!(close_code(&close), Some(CLOSE_UNAUTHORIZED));
+    task.abort();
+}
+
+#[tokio::test]
+async fn connections_over_the_cap_are_refused() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_cap(auth, 1)).await;
+
+    // The first session holds the only permit for its lifetime.
+    let (_client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("first handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // The second connection must not complete the WebSocket handshake: the
+    // server drops the TCP stream before the upgrade rather than queueing.
+    assert!(
+        connect_async(format!("ws://{addr}")).await.is_err(),
+        "the connection over the cap must be refused"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_empty_token_is_rejected_even_when_a_record_is_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    seed_device(dir.path(), "empty-device", Some(""), None).expect("seed");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(FileDeviceAuth::new(dir.path()));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (_client, reply) = TestClient::connect(addr, token_auth(""))
+        .await
+        .expect("handshake completes with a rejection frame");
+    assert_eq!(reply["error"]["code"], "unauthorized");
     task.abort();
 }
 

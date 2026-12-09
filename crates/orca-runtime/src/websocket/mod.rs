@@ -21,6 +21,7 @@ use futures_util::{SinkExt, StreamExt};
 use orca_proto::{codes, envelope::keepalive_frame, Response, RpcError};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
@@ -44,6 +45,12 @@ pub const CLOSE_UNAUTHORIZED: u16 = 4001;
 pub const CLOSE_DECRYPT_FAILURES: u16 = 4003;
 /// How many decrypt/replay failures are tolerated before closing.
 pub const MAX_DECRYPT_FAILURES: u32 = 5;
+/// Cap on any frame received before the sealed `e2ee_auth` succeeds. tungstenite
+/// cannot change its message limits mid-stream, so the 4 MiB post-auth cap is
+/// set there and this stricter bound is enforced on the received message length.
+pub const PRE_AUTH_MAX_BYTES: usize = 16 * 1024;
+/// Default cap on concurrent WebSocket connections (pre-auth hardening).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 /// The runtime's WebSocket settings.
 #[derive(Debug, Clone)]
@@ -52,6 +59,7 @@ pub struct WebSocketSettings {
     pub policy: SourcePolicy,
     pub handshake_timeout: Duration,
     pub max_message_bytes: usize,
+    pub max_connections: usize,
 }
 
 impl WebSocketSettings {
@@ -62,6 +70,7 @@ impl WebSocketSettings {
             policy: SourcePolicy::default(),
             handshake_timeout: Duration::from_secs(12),
             max_message_bytes: 4 * 1024 * 1024,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
     }
 }
@@ -75,6 +84,7 @@ struct Shared {
     policy: SourcePolicy,
     handshake_timeout: Duration,
     max_message_bytes: usize,
+    max_connections: usize,
 }
 
 /// A WebSocket transport sharing the runtime's handler registry.
@@ -101,6 +111,7 @@ impl WebSocketServer {
                 policy: settings.policy,
                 handshake_timeout: settings.handshake_timeout,
                 max_message_bytes: settings.max_message_bytes,
+                max_connections: settings.max_connections,
             }),
         }
     }
@@ -119,14 +130,34 @@ impl WebSocketServer {
         S: Future<Output = ()>,
     {
         tokio::pin!(shutdown);
+        // A hard cap on concurrent connections bounds the resources an
+        // unauthenticated peer can hold. `try_acquire` never queues: over the
+        // cap the connection is dropped immediately instead of waiting.
+        let permits = Arc::new(Semaphore::new(self.shared.max_connections));
         loop {
             tokio::select! {
                 biased;
                 () = &mut shutdown => return Ok(()),
                 accepted = listener.accept() => match accepted {
                     Ok((stream, peer)) => {
+                        let permit = match Arc::clone(&permits).try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                tracing::warn!(
+                                    peer = %peer.ip(),
+                                    max = self.shared.max_connections,
+                                    "refused a WebSocket connection over the concurrency cap"
+                                );
+                                // Dropping the stream closes it before the
+                                // upgrade, so nothing is buffered or queued.
+                                drop(stream);
+                                continue;
+                            }
+                        };
                         let shared = Arc::clone(&self.shared);
                         tokio::spawn(async move {
+                            // The permit lives for the whole session.
+                            let _permit = permit;
                             handle_connection(stream, peer.ip(), shared).await;
                         });
                     }
@@ -149,6 +180,8 @@ fn is_transient(error: &io::Error) -> bool {
 }
 
 async fn handle_connection(stream: TcpStream, peer_ip: IpAddr, shared: Arc<Shared>) {
+    // The handshake timeout also bounds the WebSocket upgrade, so a peer that
+    // opens TCP and stalls before completing the upgrade cannot pin a slot.
     let config = WebSocketConfig {
         max_message_size: Some(shared.max_message_bytes),
         max_frame_size: Some(shared.max_message_bytes),
@@ -164,6 +197,10 @@ async fn handle_connection(stream: TcpStream, peer_ip: IpAddr, shared: Arc<Share
     };
 
     // D6: a refused source never reaches the handshake, let alone a method.
+    //
+    // The upgrade is deliberately done first: the 4001 close code is a
+    // WebSocket close frame and cannot be sent on a raw TCP stream. Policy is
+    // still evaluated before any hello byte is read or parsed.
     if shared.policy.refuses(peer_ip) {
         tracing::warn!(%peer_ip, "refused a public WebSocket source");
         send_close(&mut socket, CLOSE_UNAUTHORIZED, "source address refused").await;
@@ -176,7 +213,16 @@ async fn handle_connection(stream: TcpStream, peer_ip: IpAddr, shared: Arc<Share
 
 /// The handshake and the request loop. Returns after sending a close frame.
 async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -> io::Result<()> {
-    let Some(hello_value) = receive_json(socket, shared.handshake_timeout).await? else {
+    let Some(message) = receive_message(socket, shared.handshake_timeout).await? else {
+        send_close(socket, CLOSE_UNAUTHORIZED, "handshake timed out").await;
+        return Ok(());
+    };
+    if message.len() > PRE_AUTH_MAX_BYTES {
+        tracing::warn!(bytes = message.len(), "refused an oversized pre-auth hello");
+        send_close(socket, CLOSE_UNAUTHORIZED, "handshake frame too large").await;
+        return Ok(());
+    }
+    let Some(hello_value) = control_json(socket, message).await? else {
         send_close(socket, CLOSE_UNAUTHORIZED, "handshake timed out").await;
         return Ok(());
     };
@@ -189,6 +235,14 @@ async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -
         }
     };
 
+    // Refuse a non-contributory key exchange (all-zero or low-order client
+    // key) before any key is derived or `e2ee_ready` is sent.
+    let Some(shared_secret) = shared.keypair.shared_key(&hello.client_public_key) else {
+        tracing::warn!("refused a non-contributory client public key");
+        send_close(socket, CLOSE_UNAUTHORIZED, "weak client public key").await;
+        return Ok(());
+    };
+
     let desktop_nonce = random_nonce()?;
     let transcript = e2ee::transcript(
         &hello,
@@ -197,9 +251,8 @@ async fn run_session(socket: &mut WebSocketStream<TcpStream>, shared: &Shared) -
         &desktop_nonce,
         &hello.context,
     );
-    let shared_secret = shared.keypair.shared_key(&hello.client_public_key);
     let keys = e2ee::derive_session_keys(
-        &shared_secret,
+        shared_secret,
         &hello.client_nonce,
         &desktop_nonce,
         &transcript,
@@ -237,6 +290,15 @@ async fn authenticate(
     let Some(message) = receive_message(socket, shared.handshake_timeout).await? else {
         return Ok(false);
     };
+    // The sealed auth frame is also pre-auth: apply the same 16 KiB cap the
+    // upgrade-time message limit cannot re-apply mid-stream.
+    if message.len() > PRE_AUTH_MAX_BYTES {
+        tracing::warn!(
+            bytes = message.len(),
+            "refused an oversized pre-auth auth frame"
+        );
+        return Ok(false);
+    }
     let sealed = match message {
         Message::Text(text) => decode_canonical_base64(&text),
         Message::Binary(bytes) => Some(bytes),
@@ -510,15 +572,12 @@ async fn receive_message(
     }
 }
 
-/// One plain JSON control frame (the hello). Anything else is a handshake
-/// failure, not a request.
-async fn receive_json(
+/// Parse one plain JSON control frame (the hello). Anything else is a
+/// handshake failure, not a request.
+async fn control_json(
     socket: &mut WebSocketStream<TcpStream>,
-    timeout: Duration,
+    message: Message,
 ) -> io::Result<Option<Value>> {
-    let Some(message) = receive_message(socket, timeout).await? else {
-        return Ok(None);
-    };
     match message {
         Message::Text(text) => Ok(serde_json::from_str(&text).ok()),
         Message::Binary(bytes) => Ok(serde_json::from_slice(&bytes).ok()),

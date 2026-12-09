@@ -28,6 +28,7 @@ use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 use xsalsa20poly1305::aead::{Aead, KeyInit};
 use xsalsa20poly1305::{Nonce, XSalsa20Poly1305};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// The keypair file the CLI reads to pin the host key (`nv` in the bundle).
 pub const KEYPAIR_FILE_NAME: &str = "orca-e2ee-keypair.json";
@@ -66,9 +67,13 @@ pub const KIND_TEXT: u8 = 0;
 pub const KIND_BINARY: u8 = 1;
 
 /// A long-lived X25519 keypair, persisted for stable host pinning.
-#[derive(Clone)]
+///
+/// The secret scalar is zeroized when the keypair is dropped. It is not
+/// `Clone` on purpose: a copy is another secret to track down.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct E2eeKeypair {
     secret: [u8; KEY_LEN],
+    #[zeroize(skip)]
     public: [u8; KEY_LEN],
 }
 
@@ -82,10 +87,14 @@ impl E2eeKeypair {
 
     /// Wrap 32 secret bytes. X25519 clamping happens when the scalar is used,
     /// exactly as TweetNaCl does for `nacl.box.keyPair`.
-    pub fn from_secret(secret: [u8; KEY_LEN]) -> Self {
+    pub fn from_secret(mut secret: [u8; KEY_LEN]) -> Self {
         let static_secret = StaticSecret::from(secret);
         let public = PublicKey::from(&static_secret).to_bytes();
-        Self { secret, public }
+        let keypair = Self { secret, public };
+        // `secret` is `Copy`; the local copy is wiped once the keypair owns its
+        // own bytes (the throwaway `StaticSecret` wipes itself on drop).
+        secret.zeroize();
+        keypair
     }
 
     /// The public key as canonical standard base64 (the pairing offer form).
@@ -100,11 +109,19 @@ impl E2eeKeypair {
 
     /// `nacl.box.before(peer_public, secret)`: X25519 then HSalsa20 with a zero
     /// nonce.
-    pub fn shared_key(&self, peer_public: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
+    ///
+    /// Returns `None` for a non-contributory exchange: an all-zero or low-order
+    /// peer point makes the X25519 output all-zero, so an attacker who sent one
+    /// would know the session keys. The caller must refuse the handshake with
+    /// 4001 rather than derive keys.
+    pub fn shared_key(&self, peer_public: &[u8; KEY_LEN]) -> Option<[u8; KEY_LEN]> {
         let static_secret = StaticSecret::from(self.secret);
         let shared = static_secret.diffie_hellman(&PublicKey::from(*peer_public));
+        if !shared.was_contributory() {
+            return None;
+        }
         let zero_nonce = [0u8; 16];
-        salsa20::hsalsa::<U10>(shared.as_bytes().into(), (&zero_nonce).into()).into()
+        Some(salsa20::hsalsa::<U10>(shared.as_bytes().into(), (&zero_nonce).into()).into())
     }
 
     /// Load `orca-e2ee-keypair.json` from `dir`, creating it atomically with
@@ -159,11 +176,12 @@ fn read_keypair(path: &Path) -> std::io::Result<E2eeKeypair> {
     let public = decode_canonical_base64(&parsed.public_key_b64)
         .filter(|bytes| bytes.len() == KEY_LEN)
         .ok_or_else(|| invalid_data("publicKeyB64 is not a 32-byte base64 key"))?;
-    let secret = decode_canonical_base64(&parsed.secret_key_b64)
+    let mut secret = decode_canonical_base64(&parsed.secret_key_b64)
         .filter(|bytes| bytes.len() == KEY_LEN)
         .ok_or_else(|| invalid_data("secretKeyB64 is not a 32-byte base64 key"))?;
     let mut secret_bytes = [0u8; KEY_LEN];
     secret_bytes.copy_from_slice(&secret);
+    secret.zeroize();
     let keypair = E2eeKeypair::from_secret(secret_bytes);
     if keypair.public != public.as_slice() {
         return Err(invalid_data("the E2EE keypair public key does not match"));
@@ -179,7 +197,7 @@ fn write_keypair_atomic(path: &Path, keypair: &E2eeKeypair) -> std::io::Result<(
         public_key_b64: STANDARD.encode(keypair.public),
         secret_key_b64: STANDARD.encode(keypair.secret),
     };
-    let raw = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
+    let mut raw = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -210,6 +228,8 @@ fn write_keypair_atomic(path: &Path, keypair: &E2eeKeypair) -> std::io::Result<(
         Ok(())
     })();
 
+    // The serialized buffer holds the secret key; wipe it either way.
+    raw.zeroize();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -229,17 +249,25 @@ pub fn decode_canonical_base64(value: &str) -> Option<Vec<u8>> {
 }
 
 /// The 96-byte HKDF output split into the two directional keys and session id.
-#[derive(Clone)]
+///
+/// The directional keys are wiped on drop. The session id and transcript hash
+/// are public transcript values, not secrets.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionKeys {
     pub mobile_to_desktop: [u8; KEY_LEN],
     pub desktop_to_mobile: [u8; KEY_LEN],
+    #[zeroize(skip)]
     pub session_id: [u8; SESSION_ID_LEN],
+    #[zeroize(skip)]
     pub transcript_hash: [u8; 32],
 }
 
 /// `deriveV2KeySchedule` (`C3e`) and the transcript hash.
+///
+/// Takes the shared secret by value and wipes it: it is only needed to key the
+/// HKDF and must not outlive this function.
 pub fn derive_session_keys(
-    shared_secret: &[u8; KEY_LEN],
+    mut shared_secret: [u8; KEY_LEN],
     client_nonce: &[u8; KEY_LEN],
     desktop_nonce: &[u8; KEY_LEN],
     transcript: &[u8],
@@ -258,7 +286,7 @@ pub fn derive_session_keys(
     let mut okm = [0u8; 96];
     // `expand` only fails for absurd output lengths; 96 is a valid length, so
     // this cannot fail for a valid HKDF-SHA256 instantiation.
-    if Hkdf::<Sha256>::new(Some(&salt), shared_secret)
+    if Hkdf::<Sha256>::new(Some(&salt), &shared_secret)
         .expand(&info, &mut okm)
         .is_err()
     {
@@ -266,6 +294,7 @@ pub fn derive_session_keys(
         // never authenticate, so the caller fails closed.
         okm = [0u8; 96];
     }
+    shared_secret.zeroize();
 
     let mut mobile_to_desktop = [0u8; KEY_LEN];
     let mut desktop_to_mobile = [0u8; KEY_LEN];
@@ -273,6 +302,8 @@ pub fn derive_session_keys(
     mobile_to_desktop.copy_from_slice(&okm[0..32]);
     desktop_to_mobile.copy_from_slice(&okm[32..64]);
     session_id.copy_from_slice(&okm[64..96]);
+    // The 96-byte schedule has been split into the keys above; wipe the copy.
+    okm.zeroize();
     SessionKeys {
         mobile_to_desktop,
         desktop_to_mobile,
@@ -805,14 +836,14 @@ mod tests {
         let client_nonce = [4u8; 32];
         let desktop_nonce = [5u8; 32];
         let transcript = b"transcript";
-        let keys = derive_session_keys(&shared, &client_nonce, &desktop_nonce, transcript);
+        let keys = derive_session_keys(shared, &client_nonce, &desktop_nonce, transcript);
         assert_ne!(keys.mobile_to_desktop, keys.desktop_to_mobile);
         assert_eq!(keys.session_id.len(), SESSION_ID_LEN);
         assert_eq!(keys.transcript_hash, Sha256::digest(transcript).as_slice());
 
         // The salt and info labels really are inputs: a different nonce changes
         // every output.
-        let other = derive_session_keys(&shared, &[9u8; 32], &desktop_nonce, transcript);
+        let other = derive_session_keys(shared, &[9u8; 32], &desktop_nonce, transcript);
         assert_ne!(keys.mobile_to_desktop, other.mobile_to_desktop);
     }
 

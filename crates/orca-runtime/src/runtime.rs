@@ -1,5 +1,6 @@
 //! Startup and shutdown of a real runtime process.
 
+use std::fs::{File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +28,12 @@ use crate::{shutdown, time};
 pub async fn serve(config: Config) -> Result<()> {
     let data_dir = config.data_dir.clone();
     ensure_private_dir(&data_dir)?;
+
+    // Hold an exclusive lock for the whole lifetime *before* probing or
+    // touching the socket and the runtime file. Two runtimes starting at once
+    // on one data folder now serialise here instead of racing the stale-socket
+    // probe and clobbering each other's live socket.
+    let _lock = RuntimeLock::acquire(&data_dir)?;
 
     // Open (and migrate) the store before advertising the runtime as ready.
     let store = orca_store::Store::open_in(&data_dir).context("open the runtime store")?;
@@ -128,16 +135,21 @@ async fn start_websocket(
         policy: SourcePolicy {
             refuse_public: section.refuse_public,
         },
+        max_connections: section.max_connections,
         ..WebSocketSettings::new(listen)
     };
     // Persist before binding: the effective policy is auditable even if the
     // bind fails.
     settings.policy.persist(data_dir)?;
 
+    // Load the host key before binding so a keypair failure never leaves a
+    // listener open. If anything below fails, `serve` returns and its
+    // `Cleanup` guard removes the unix socket (and any runtime file) this
+    // process wrote before exiting.
+    let keypair = E2eeKeypair::load_or_create(data_dir)?;
     let (listener, local) = WebSocketServer::bind(listen)
         .await
         .with_context(|| format!("bind the WebSocket listener on {listen}"))?;
-    let keypair = E2eeKeypair::load_or_create(data_dir)?;
     let auth: Arc<dyn DeviceAuth> = Arc::new(FileDeviceAuth::new(data_dir));
     let server = WebSocketServer::new(
         info.clone(),
@@ -150,12 +162,34 @@ async fn start_websocket(
             ..settings
         },
     );
+    // A wildcard bind is not a connectable address: publish the configured
+    // advertise address, or loopback when none is set.
+    let endpoint = published_endpoint(local, section.advertise.as_deref());
     transports.push(Transport {
         kind: "websocket".into(),
-        endpoint: format!("ws://{local}"),
+        endpoint: endpoint.clone(),
     });
-    tracing::info!(endpoint = %format!("ws://{local}"), "WebSocket transport enabled");
+    tracing::info!(%endpoint, "WebSocket transport enabled");
     Ok((server, listener))
+}
+
+/// The `ws://` endpoint published in `orca-runtime.json`.
+///
+/// `bind` may be a wildcard (`0.0.0.0` / `::`), which a client cannot dial.
+/// Publish `advertise` when the owner set one, else the loopback address of the
+/// same family; a concrete bind address is published as-is.
+fn published_endpoint(local: std::net::SocketAddr, advertise: Option<&str>) -> String {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    if let Some(host) = advertise {
+        return format!("ws://{host}:{}", local.port());
+    }
+    let ip = match local.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("ws://{}", SocketAddr::new(ip, local.port()))
 }
 
 /// Run the unix and WebSocket servers until the process gets a shutdown signal.
@@ -202,8 +236,43 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Bind the runtime socket 0600. A stale socket file is removed; a live one
-/// means another instance owns this data folder.
+/// The exclusive runtime lock, held for the whole process lifetime.
+///
+/// `flock` is released automatically when the process exits (or the `File` is
+/// dropped), so a crashed runtime never leaves a stale lock. The file itself is
+/// intentionally never deleted: unlinking a lock file that another process may
+/// be about to lock reintroduces the race it is meant to prevent.
+#[derive(Debug)]
+struct RuntimeLock {
+    _file: File,
+}
+
+impl RuntimeLock {
+    fn acquire(data_dir: &Path) -> Result<Self> {
+        let path = data_dir.join("orca-rs.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open runtime lock {}", path.display()))?;
+        if file.try_lock().is_err() {
+            bail!(
+                "another orca-rs runtime is already running on {}",
+                data_dir.display()
+            );
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+/// Bind the runtime socket 0600.
+///
+/// The caller holds [`RuntimeLock`], so this process is the only one that may
+/// bind the socket: a stale file (from a crash) is removed and a fresh socket
+/// is bound directly at its final path, with no temporary-name rename step that
+/// could replace a live socket. The data directory is 0700 and is the real
+/// guard; the 0600 mode is a second layer.
 fn bind_socket(path: &Path) -> Result<UnixListener> {
     if path.exists() {
         match std::os::unix::net::UnixStream::connect(path) {
@@ -217,32 +286,16 @@ fn bind_socket(path: &Path) -> Result<UnixListener> {
             }
         }
     }
-    // The data directory is 0700; that is the real guard. Bind under a
-    // temporary name inside it, tighten the mode, then rename into place, so
-    // the socket never appears at its public path with a wider mode.
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let temporary = directory.join(format!(".s.{}", std::process::id()));
-    if temporary.exists() {
-        std::fs::remove_file(&temporary)
-            .with_context(|| format!("remove stale socket {}", temporary.display()))?;
-    }
-    let listener = UnixListener::bind(&temporary)
-        .with_context(|| format!("bind unix socket {}", temporary.display()))?;
-    let result = (|| {
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("make socket {} private", temporary.display()))?;
-        std::fs::rename(&temporary, path)
-            .with_context(|| format!("publish unix socket {}", path.display()))
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
-    }
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("bind unix socket {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("make socket {} private", path.display()))?;
     Ok(listener)
 }
 
-/// Removes the socket and the discovery file, but only the discovery file this
-/// process wrote.
+/// Removes the files this process published: the discovery file only when it
+/// still carries our runtime id, and the socket we bound while holding the
+/// runtime lock.
 struct Cleanup {
     data_dir: std::path::PathBuf,
     socket_path: std::path::PathBuf,
@@ -296,6 +349,71 @@ mod tests {
         // The file outlives the listener; binding again must clear the stale
         // socket rather than fail.
         let _listener = bind_socket(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_runtime_lock_is_exclusive() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = RuntimeLock::acquire(dir.path())?;
+        let second = RuntimeLock::acquire(dir.path());
+        assert!(second.is_err(), "a second runtime must not take the lock");
+        assert!(second.unwrap_err().to_string().contains("already running"));
+        drop(first);
+        // Once released, a fresh runtime can start again.
+        let _third = RuntimeLock::acquire(dir.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn published_endpoint_never_advertises_a_wildcard() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 6770);
+        assert_eq!(published_endpoint(v4, None), "ws://127.0.0.1:6770");
+
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 6770);
+        assert_eq!(published_endpoint(v6, None), "ws://[::1]:6770");
+
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 6770);
+        assert_eq!(published_endpoint(lan, None), "ws://10.0.0.5:6770");
+
+        assert_eq!(
+            published_endpoint(v4, Some("runtime.example")),
+            "ws://runtime.example:6770"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_websocket_bind_cleans_up_the_unix_socket() -> Result<()> {
+        // Hold the port so the WebSocket bind fails after the unix socket was
+        // already published.
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let taken = blocker.local_addr()?;
+
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join(crate::config::DEFAULT_SOCKET_NAME);
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            server: crate::config::ServerSection::default(),
+            logging: crate::config::LoggingSection::default(),
+            websocket: Some(crate::config::WebSocketSection {
+                bind: "127.0.0.1".into(),
+                port: taken.port(),
+                ..crate::config::WebSocketSection::default()
+            }),
+        };
+
+        let error = serve(config).await.expect_err("the ws bind must fail");
+        assert!(
+            error.to_string().contains("WebSocket"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !socket_path.exists(),
+            "the unix socket must be removed when startup fails"
+        );
+        drop(blocker);
         Ok(())
     }
 }
