@@ -14,6 +14,7 @@ ed25519-dalek.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
+libc.workspace = true
 orca-proto = { path = "../orca-proto" }
 orca-ptyd = { path = "../orca-ptyd" }
 orca-store = { path = "../orca-store" }

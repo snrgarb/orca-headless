@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::registry::{HandlerContext, Registry};
 
 pub mod git;
+pub mod pairing;
 pub mod params;
 pub mod repo;
 pub mod selectors;

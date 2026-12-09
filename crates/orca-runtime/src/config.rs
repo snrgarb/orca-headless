@@ -71,6 +71,10 @@ pub struct WebSocketSection {
     /// Post-auth idle timeout in seconds (`0` is rejected). An authenticated
     /// session that sends nothing for this long is closed and its slot released.
     pub idle_timeout_seconds: u64,
+    /// How often an open session re-reads its credential in seconds (`0` is
+    /// rejected). Revoking a device, exchanging or expiring a ticket, or rotating
+    /// the offer closes an already-open session within this interval.
+    pub reauth_interval_seconds: u64,
     /// Address to publish in `orca-runtime.json` when `bind` is a wildcard.
     /// Unset means loopback is published instead of `0.0.0.0`/`::`. Must be an
     /// IP literal or a hostname: never a URL, a port or a wildcard address.
@@ -85,6 +89,7 @@ impl Default for WebSocketSection {
             refuse_public: true,
             max_connections: crate::websocket::DEFAULT_MAX_CONNECTIONS,
             idle_timeout_seconds: crate::websocket::DEFAULT_IDLE_TIMEOUT.as_secs(),
+            reauth_interval_seconds: crate::websocket::DEFAULT_REAUTH_INTERVAL.as_secs(),
             advertise: None,
         }
     }
@@ -190,6 +195,9 @@ impl FileConfig {
             }
             if websocket.idle_timeout_seconds == 0 {
                 bail!("websocket.idle_timeout_seconds must be at least 1");
+            }
+            if websocket.reauth_interval_seconds == 0 {
+                bail!("websocket.reauth_interval_seconds must be at least 1");
             }
             websocket.validate_advertise()?;
         }

@@ -18,6 +18,11 @@ pub fn installation_id() -> Result<String> {
     Ok(format!("inst-{}", random_hex(12)?))
 }
 
+/// A fresh paired-device id, `dev-` plus 12 random bytes as hex.
+pub fn device_id() -> Result<String> {
+    Ok(format!("dev-{}", random_hex(12)?))
+}
+
 /// A fresh repo id. Never starts with `folder:` or `worktree:`, which the CLI
 /// gives special meaning.
 pub fn repo_id() -> Result<String> {

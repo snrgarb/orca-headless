@@ -23,6 +23,8 @@ getrandom = "0.4"
 hkdf = "0.12"
 libc = "0.2"
 nix = { version = "0.32", features = ["fs", "process", "signal", "term"] }
+# Terminal QR for `orca-rs pair`; the unicode renderer needs no image or svg deps.
+qrcode = { version = "0.14", default-features = false }
 salsa20 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

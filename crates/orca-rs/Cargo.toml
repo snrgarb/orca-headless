@@ -13,13 +13,14 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+orca-proto = { path = "../orca-proto" }
 orca-runtime = { path = "../orca-runtime" }
+qrcode.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
 nix = { version = "0.32", features = ["signal", "process"] }
 orca-conformance = { path = "../../tests/conformance" }
-orca-proto = { path = "../orca-proto" }
-serde_json.workspace = true
 tempfile.workspace = true
