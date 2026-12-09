@@ -61,10 +61,10 @@ fn real_runtime_status_get_matches_the_discovery_file() -> Result<()> {
     );
 
     if !harness.cli_available() {
-        eprintln!(
-            "skipping the `orca status --json` half of TC-01: {}",
+        orca_conformance::cli::skip_cli(&format!(
+            "the `orca status --json` half of TC-01: {}",
             harness.cli().unavailable_reason()
-        );
+        ))?;
         return Ok(());
     }
 
@@ -157,10 +157,10 @@ fn real_runtime_answers_unimplemented_methods_with_method_not_found() -> Result<
         .is_some_and(|message| message.contains("not supported by orca-rs")));
 
     if !harness.cli_available() {
-        eprintln!(
-            "skipping the CLI half of TC-13: {}",
+        orca_conformance::cli::skip_cli(&format!(
+            "the CLI half of TC-13: {}",
             harness.cli().unavailable_reason()
-        );
+        ))?;
         return Ok(());
     }
 

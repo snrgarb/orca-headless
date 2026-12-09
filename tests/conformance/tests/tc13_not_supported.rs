@@ -14,7 +14,7 @@ use orca_conformance::Harness;
 fn unimplemented_method_reports_method_not_found_without_crashing() -> Result<()> {
     let mut harness = Harness::new()?;
     if !harness.cli_available() {
-        eprintln!("skipping TC-13: {}", harness.cli().unavailable_reason());
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
         return Ok(());
     }
 

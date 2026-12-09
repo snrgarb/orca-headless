@@ -25,8 +25,8 @@ pub fn register(registry: &mut Registry, context: &HandlerContext) {
 /// How many refs `repo.searchRefs` returns unless the caller asks for fewer.
 const DEFAULT_REF_LIMIT: u64 = 50;
 
-async fn list(_context: HandlerContext, _params: Option<Value>) -> Result<Value, RpcError> {
-    let store = open_store(&_context)?;
+async fn list(context: HandlerContext, _params: Option<Value>) -> Result<Value, RpcError> {
+    let store = open_store(&context)?;
     let rows = repos::list(store.connection()).map_err(selectors::store_error)?;
     Ok(json!({
         "repos": rows.iter().map(repo_json).collect::<Vec<_>>(),

@@ -92,18 +92,22 @@ pub fn find_by_name(
         .optional()
 }
 
-/// A worktree called `name` (or displayed as it) in any repo; the CLI's
-/// `name:` selector does not carry a repo.
-pub fn find_by_name_any(
+/// Every worktree called `name` or displayed as it, optionally limited to one
+/// repo. More than one row is possible across repos, so the caller decides
+/// whether that is unique or ambiguous; rows are never silently truncated.
+pub fn find_named(
     connection: &Connection,
+    repo_id: Option<&str>,
     name: &str,
-) -> rusqlite::Result<Option<WorktreeRow>> {
+) -> rusqlite::Result<Vec<WorktreeRow>> {
     let sql = format!(
         "SELECT {COLUMNS} FROM worktrees
-         WHERE name = ?1 OR display_name = ?1
-         ORDER BY created_at LIMIT 1"
+         WHERE (?1 IS NULL OR repo_id = ?1) AND (name = ?2 OR display_name = ?2)
+         ORDER BY path"
     );
-    connection.query_row(&sql, [name], from_row).optional()
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(params![repo_id, name], from_row)?;
+    rows.collect()
 }
 
 pub fn find_by_branch(
@@ -117,15 +121,21 @@ pub fn find_by_branch(
         .optional()
 }
 
-/// A worktree on `branch` in any repo; the CLI's `branch:` selector does not
-/// carry a repo.
-pub fn find_by_branch_any(
+/// Every worktree on `branch`, optionally limited to one repo. More than one
+/// row is possible across repos; the caller decides whether that is ambiguous.
+pub fn find_on_branch(
     connection: &Connection,
+    repo_id: Option<&str>,
     branch: &str,
-) -> rusqlite::Result<Option<WorktreeRow>> {
-    let sql =
-        format!("SELECT {COLUMNS} FROM worktrees WHERE branch = ?1 ORDER BY created_at LIMIT 1");
-    connection.query_row(&sql, [branch], from_row).optional()
+) -> rusqlite::Result<Vec<WorktreeRow>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM worktrees
+         WHERE (?1 IS NULL OR repo_id = ?1) AND branch = ?2
+         ORDER BY path"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(params![repo_id, branch], from_row)?;
+    rows.collect()
 }
 
 pub fn find_by_path(connection: &Connection, path: &str) -> rusqlite::Result<Option<WorktreeRow>> {
@@ -249,6 +259,56 @@ mod tests {
                 .expect("find")
                 .map(|row| row.id),
             Some("w2".into())
+        );
+    }
+
+    #[test]
+    fn cross_repo_name_and_branch_lookups_return_every_match() {
+        let (_dir, store) = open();
+        let connection = store.connection();
+        repos::insert(
+            connection,
+            &NewRepo {
+                id: "r2",
+                name: "other",
+                path: "/tmp/other",
+                kind: "git",
+                base_ref: Some("main"),
+                created_at: 1,
+            },
+        )
+        .expect("insert repo");
+        insert(connection, &new_worktree("w1", "feat", "/tmp/one")).expect("insert");
+        let mut second = new_worktree("w2", "feat", "/tmp/two");
+        second.repo_id = "r2";
+        insert(connection, &second).expect("insert");
+
+        assert_eq!(
+            find_named(connection, None, "feat").expect("named").len(),
+            2,
+            "two repos may each have a worktree called feat"
+        );
+        assert_eq!(
+            find_named(connection, Some("r2"), "feat")
+                .expect("named")
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["w2"]
+        );
+        assert_eq!(
+            find_on_branch(connection, None, "feat")
+                .expect("branch")
+                .len(),
+            2
+        );
+        assert_eq!(
+            find_on_branch(connection, Some("r1"), "feat")
+                .expect("branch")
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["w1"]
         );
     }
 

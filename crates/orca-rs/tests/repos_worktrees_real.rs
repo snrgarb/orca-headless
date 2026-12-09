@@ -100,7 +100,7 @@ fn worktree_ids(result: &Value) -> Vec<String> {
 fn tc03_repos_and_worktrees_survive_a_restart() -> Result<()> {
     let mut harness = Harness::new()?;
     if !harness.cli_available() {
-        eprintln!("skipping TC-03: {}", harness.cli().unavailable_reason());
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
         return Ok(());
     }
     spawn_runtime(&mut harness)?;
@@ -174,7 +174,7 @@ fn tc03_repos_and_worktrees_survive_a_restart() -> Result<()> {
 fn tc04_removal_keeps_the_branch_and_selectors_resolve() -> Result<()> {
     let mut harness = Harness::new()?;
     if !harness.cli_available() {
-        eprintln!("skipping TC-04: {}", harness.cli().unavailable_reason());
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
         return Ok(());
     }
     spawn_runtime(&mut harness)?;
@@ -207,6 +207,7 @@ fn tc04_removal_keeps_the_branch_and_selectors_resolve() -> Result<()> {
         "name:keeper".to_owned(),
         "branch:feat/keep".to_owned(),
         format!("path:{worktree_path}"),
+        format!("identity:{worktree_id}"),
     ] {
         let shown = orca(
             &harness,
@@ -219,13 +220,48 @@ fn tc04_removal_keeps_the_branch_and_selectors_resolve() -> Result<()> {
         );
     }
 
-    // `current` is resolved by the CLI from the caller's directory.
+    // `current` and `active` are resolved from the caller's directory.
     let output = harness.run_cli_in(
         Path::new(&worktree_path),
         &["worktree".into(), "current".into(), "--json".into()],
     )?;
     let current = result_of(&["worktree current".into()], output)?;
     assert_eq!(string_at(&current, "/worktree/id")?, worktree_id);
+    for selector in ["current", "active"] {
+        let output = harness.run_cli_in(
+            Path::new(&worktree_path),
+            &[
+                "worktree".into(),
+                "show".into(),
+                "--worktree".into(),
+                selector.into(),
+                "--json".into(),
+            ],
+        )?;
+        let shown = result_of(&[format!("worktree show {selector}")], output)?;
+        assert_eq!(
+            string_at(&shown, "/worktree/id")?,
+            worktree_id,
+            "{selector}"
+        );
+    }
+
+    // Without a cwd outside any checkout, `current`/`active` cannot resolve.
+    for selector in ["current", "active"] {
+        let output = harness.run_cli(&[
+            "worktree".into(),
+            "show".into(),
+            "--worktree".into(),
+            selector.into(),
+            "--json".into(),
+        ])?;
+        assert_ne!(output.exit_code(), Some(0), "{selector} without a cwd");
+        assert_eq!(
+            output.json()?["error"]["code"],
+            "selector_not_found",
+            "{selector} without a cwd"
+        );
+    }
 
     let renamed = orca(
         &harness,
@@ -288,10 +324,10 @@ fn tc04_removal_keeps_the_branch_and_selectors_resolve() -> Result<()> {
 fn create_is_idempotent_and_honours_parent_base_and_repo_metadata() -> Result<()> {
     let mut harness = Harness::new()?;
     if !harness.cli_available() {
-        eprintln!(
-            "skipping the parent/base/metadata half of TC-04: {}",
+        orca_conformance::cli::skip_cli(&format!(
+            "the parent/base/metadata half of TC-04: {}",
             harness.cli().unavailable_reason()
-        );
+        ))?;
         return Ok(());
     }
     spawn_runtime(&mut harness)?;
@@ -433,6 +469,607 @@ fn create_is_idempotent_and_honours_parent_base_and_repo_metadata() -> Result<()
     assert!(
         names.contains(&"refs/heads/feat/from-develop"),
         "search finds the branch by name: {refs}"
+    );
+    Ok(())
+}
+
+/// Run one raw RPC through the unix socket, without the CLI in the way.
+fn raw_call(harness: &Harness, method: &str, params: Option<Value>) -> Result<Value> {
+    let runtime_file = harness.runtime_file()?;
+    let mut frame = serde_json::json!({
+        "id": format!("test-{method}"),
+        "authToken": runtime_file.auth_token,
+        "method": method,
+    });
+    if let Some(params) = params {
+        frame["params"] = params;
+    }
+    let (reply, _closed) = harness.raw_request(&frame)?;
+    assert_eq!(reply["ok"], true, "{method} reply: {reply}");
+    Ok(reply["result"].clone())
+}
+
+/// The first answer of a CLI call that must fail, as an `(exit, error)` pair.
+fn orca_error(harness: &Harness, args: &[&str]) -> Result<(Option<i32>, Value)> {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let output = harness.run_cli(&args)?;
+    let envelope = output.json()?;
+    Ok((output.exit_code(), envelope["error"].clone()))
+}
+
+/// The checked-in branch inside a worktree.
+fn head_branch(worktree: &Path) -> Result<String> {
+    git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+/// The branch names in a repository, sorted.
+fn branch_names(repo: &Path) -> Result<Vec<String>> {
+    let names = git(
+        repo,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )?;
+    let mut names: Vec<String> = names.lines().map(str::to_owned).collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Register `repo_path` and return the repo selector to use in later calls.
+fn add_repo(harness: &Harness, repo_path: &Path) -> Result<String> {
+    let text = repo_path.display().to_string();
+    orca(harness, &["repo", "add", "--path", &text, "--json"])?;
+    let name = repo_path
+        .file_name()
+        .context("repo path names a directory")?
+        .to_string_lossy()
+        .into_owned();
+    Ok(format!("name:{name}"))
+}
+
+/// Item 1: an existing branch is checked out as-is, never recreated under the
+/// new directory's name.
+#[test]
+fn existing_branch_is_checked_out_not_recreated() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let repo_path = harness.data_dir().join("n9-repo");
+    init_repo(&repo_path)?;
+    git(&repo_path, &["branch", "existing"])?;
+    let repo = add_repo(&harness, &repo_path)?;
+
+    let created = orca(
+        &harness,
+        &[
+            "worktree", "create", "--repo", &repo, "--name", "n9", "--branch", "existing", "--json",
+        ],
+    )?;
+    let printed_branch = string_at(&created, "/worktree/branch")?;
+    let worktree_path = PathBuf::from(string_at(&created, "/worktree/path")?);
+
+    // The store answer and the real checkout agree.
+    assert_eq!(printed_branch, "existing");
+    assert_eq!(head_branch(&worktree_path)?, "existing");
+    assert_eq!(
+        branch_names(&repo_path)?,
+        vec!["existing".to_owned(), "main".to_owned()],
+        "no branch named after the directory was created"
+    );
+    let porcelain = git(&repo_path, &["worktree", "list", "--porcelain"])?;
+    assert!(porcelain.contains("branch refs/heads/existing"));
+    Ok(())
+}
+
+/// Item 2: `worktree.lineageList` reports the stored parent links.
+#[test]
+fn lineage_list_reports_parent_child_and_grandchild() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let repo_path = harness.data_dir().join("lineage-repo");
+    init_repo(&repo_path)?;
+    let repo = add_repo(&harness, &repo_path)?;
+
+    let parent = orca(
+        &harness,
+        &[
+            "worktree", "create", "--repo", &repo, "--name", "parent", "--json",
+        ],
+    )?;
+    let parent_id = string_at(&parent, "/worktree/id")?.to_owned();
+    let child = orca(
+        &harness,
+        &[
+            "worktree",
+            "create",
+            "--repo",
+            &repo,
+            "--name",
+            "child",
+            "--parent-worktree",
+            "name:parent",
+            "--json",
+        ],
+    )?;
+    let child_id = string_at(&child, "/worktree/id")?.to_owned();
+    let grandchild = orca(
+        &harness,
+        &[
+            "worktree",
+            "create",
+            "--repo",
+            &repo,
+            "--name",
+            "grandchild",
+            "--parent-worktree",
+            "name:child",
+            "--json",
+        ],
+    )?;
+    let grandchild_id = string_at(&grandchild, "/worktree/id")?.to_owned();
+
+    // The CLI only asks for lineageList for cross-store parents, so ask the
+    // socket directly, in the fixture shape.
+    let result = raw_call(&harness, "worktree.lineageList", None)?;
+    assert!(
+        string_at(&result, "/installationId")?.starts_with("inst-"),
+        "{result}"
+    );
+    let entries = result["entries"]
+        .as_array()
+        .context("entries is an array")?;
+    assert_eq!(entries.len(), 2, "one link per child: {result}");
+    let link = |child_id: &str| {
+        entries
+            .iter()
+            .find(|entry| entry["worktreeId"] == child_id)
+            .cloned()
+            .with_context(|| format!("no lineage entry for {child_id}"))
+    };
+    assert_eq!(link(&child_id)?["parentWorktreeId"], parent_id);
+    assert_eq!(link(&grandchild_id)?["parentWorktreeId"], child_id);
+    assert_eq!(link(&child_id)?["parentWorktreeInstanceId"], parent_id);
+    assert_eq!(link(&grandchild_id)?["parentWorktreeInstanceId"], child_id);
+    Ok(())
+}
+
+/// Item 3: one name in two repos is a clear error, not the first row.
+#[test]
+fn a_name_in_two_repos_is_an_ambiguous_selector_error() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let mut ids = Vec::new();
+    for repo_name in ["repo-a", "repo-b"] {
+        let repo_path = harness.data_dir().join(repo_name);
+        init_repo(&repo_path)?;
+        let repo = add_repo(&harness, &repo_path)?;
+        let created = orca(
+            &harness,
+            &[
+                "worktree", "create", "--repo", &repo, "--name", "feat", "--json",
+            ],
+        )?;
+        ids.push(string_at(&created, "/worktree/id")?.to_owned());
+    }
+
+    let (exit, error) = orca_error(
+        &harness,
+        &["worktree", "show", "--worktree", "name:feat", "--json"],
+    )?;
+    assert_eq!(exit, Some(1), "{error}");
+    assert_eq!(error["code"], "invalid_argument", "{error}");
+    for id in &ids {
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|text| text.contains(id)),
+            "the error lists {id}: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// Item 4: identical concurrent creates all succeed and return one row.
+#[test]
+fn concurrent_identical_creates_are_idempotent() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let repo_path = harness.data_dir().join("race-repo");
+    init_repo(&repo_path)?;
+    let repo = add_repo(&harness, &repo_path)?;
+
+    let ids = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..5)
+            .map(|_| {
+                let harness = &harness;
+                let repo = repo.clone();
+                scope.spawn(move || -> Result<String> {
+                    let created = orca(
+                        harness,
+                        &[
+                            "worktree", "create", "--repo", &repo, "--name", "race", "--json",
+                        ],
+                    )?;
+                    Ok(string_at(&created, "/worktree/id")?.to_owned())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("create thread"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+
+    assert_eq!(ids.len(), 5);
+    assert!(
+        ids.windows(2).all(|pair| pair[0] == pair[1]),
+        "every create returns the same worktree: {ids:?}"
+    );
+    let porcelain = git(&repo_path, &["worktree", "list", "--porcelain"])?;
+    let worktrees = porcelain.matches("worktree ").count();
+    assert_eq!(
+        worktrees, 2,
+        "one root plus one created checkout: {porcelain}"
+    );
+    Ok(())
+}
+
+/// Item 5: a checkout without a store row is adopted; an unrelated directory
+/// is a clear error.
+#[test]
+fn an_orphaned_checkout_is_adopted_and_a_plain_dir_is_refused() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let repo_path = harness.data_dir().join("orphan-repo");
+    init_repo(&repo_path)?;
+    let repo = add_repo(&harness, &repo_path)?;
+
+    // Simulate "git succeeded, insert failed": the checkout exists, no row.
+    let orphan = harness.data_dir().join("workspaces/orphan-repo/adopted");
+    std::fs::create_dir_all(orphan.parent().context("target parent")?)?;
+    git(
+        &repo_path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/adopted",
+            "--",
+            orphan.to_str().context("target path is utf8")?,
+            "main",
+        ],
+    )?;
+
+    let adopted = orca(
+        &harness,
+        &[
+            "worktree",
+            "create",
+            "--repo",
+            &repo,
+            "--name",
+            "adopted",
+            "--branch",
+            "feat/adopted",
+            "--json",
+        ],
+    )?;
+    assert_eq!(string_at(&adopted, "/worktree/branch")?, "feat/adopted");
+    assert_eq!(head_branch(&orphan)?, "feat/adopted");
+    let listed = orca(&harness, &["worktree", "list", "--json"])?;
+    assert_eq!(
+        worktree_ids(&listed).len(),
+        2,
+        "the adopted checkout got a row: {listed}"
+    );
+
+    // A directory that is not a registered worktree of this repo is refused.
+    let blocked = harness.data_dir().join("workspaces/orphan-repo/blocked");
+    std::fs::create_dir_all(&blocked)?;
+    let (exit, error) = orca_error(
+        &harness,
+        &[
+            "worktree",
+            "create",
+            "--repo",
+            &repo,
+            "--name",
+            "blocked",
+            "--branch",
+            "feat/blocked",
+            "--json",
+        ],
+    )?;
+    assert_eq!(exit, Some(1), "{error}");
+    assert_eq!(error["code"], "invalid_argument", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("already exists")
+                && text.contains("not a registered worktree")),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// Item 6: idempotency only holds when both name and branch match.
+#[test]
+fn create_conflicts_when_only_the_name_or_only_the_branch_matches() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let repo_path = harness.data_dir().join("conflict-repo");
+    init_repo(&repo_path)?;
+    let repo = add_repo(&harness, &repo_path)?;
+    let first = orca(
+        &harness,
+        &[
+            "worktree", "create", "--repo", &repo, "--name", "d1", "--branch", "dup", "--json",
+        ],
+    )?;
+    let first_id = string_at(&first, "/worktree/id")?.to_owned();
+
+    // Same name and branch is the same worktree, not a duplicate.
+    let retried = orca(
+        &harness,
+        &[
+            "worktree", "create", "--repo", &repo, "--name", "d1", "--branch", "dup", "--json",
+        ],
+    )?;
+    assert_eq!(string_at(&retried, "/worktree/id")?, first_id);
+
+    // Same branch, different name: branch conflict.
+    let (exit, error) = orca_error(
+        &harness,
+        &[
+            "worktree", "create", "--repo", &repo, "--name", "d2", "--branch", "dup", "--json",
+        ],
+    )?;
+    assert_eq!(exit, Some(1), "{error}");
+    assert_eq!(error["code"], "invalid_argument", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("dup")),
+        "the branch conflict names the branch: {error}"
+    );
+
+    // Same name, different branch: name conflict.
+    let (exit, error) = orca_error(
+        &harness,
+        &[
+            "worktree", "create", "--repo", &repo, "--name", "d1", "--branch", "other", "--json",
+        ],
+    )?;
+    assert_eq!(exit, Some(1), "{error}");
+    assert_eq!(error["code"], "invalid_argument", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("d1")),
+        "the name conflict names the worktree: {error}"
+    );
+    Ok(())
+}
+
+/// Item 1/7: `--base-branch` accepts rev expressions and rejects options.
+#[test]
+fn base_branch_accepts_rev_expressions_and_rejects_options() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let repo_path = harness.data_dir().join("rev-repo");
+    init_repo(&repo_path)?;
+    git(&repo_path, &["commit", "--allow-empty", "-m", "second"])?;
+    let head = git(&repo_path, &["rev-parse", "HEAD"])?;
+    let parent = git(&repo_path, &["rev-parse", "HEAD~1"])?;
+    git(&repo_path, &["branch", "older", "HEAD~1"])?;
+    let repo = add_repo(&harness, &repo_path)?;
+
+    for (name, base, expected) in [
+        ("rev-head", "HEAD~1", &parent),
+        ("rev-sha", head.as_str(), &head),
+        ("rev-caret", "main^", &parent),
+        ("rev-branch", "older", &parent),
+    ] {
+        let created = orca(
+            &harness,
+            &[
+                "worktree",
+                "create",
+                "--repo",
+                &repo,
+                "--name",
+                name,
+                "--branch",
+                &format!("feat/{name}"),
+                "--base-branch",
+                base,
+                "--json",
+            ],
+        )?;
+        let path = PathBuf::from(string_at(&created, "/worktree/path")?);
+        assert_eq!(
+            git(&path, &["rev-parse", "HEAD"])?,
+            *expected,
+            "base {base}"
+        );
+    }
+
+    for (args, field) in [
+        (
+            vec![
+                "worktree",
+                "create",
+                "--repo",
+                &repo,
+                "--name",
+                "opt-base",
+                "--base-branch=-x",
+                "--json",
+            ],
+            "baseBranch",
+        ),
+        (
+            vec![
+                "worktree",
+                "create",
+                "--repo",
+                &repo,
+                "--name",
+                "opt-branch",
+                "--branch=--upload-pack=x",
+                "--json",
+            ],
+            "branch",
+        ),
+    ] {
+        let (exit, error) = orca_error(&harness, &args)?;
+        assert_eq!(exit, Some(1), "{error}");
+        assert_eq!(error["code"], "invalid_argument", "{error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|text| text.contains(field)),
+            "the error names {field}: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// Item 9: option-looking and path-like names are refused.
+#[test]
+fn names_cannot_escape_or_inject_options() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let repo_path = harness.data_dir().join("names-repo");
+    init_repo(&repo_path)?;
+    let repo = add_repo(&harness, &repo_path)?;
+    for name in ["../evil", "/abs", "-x"] {
+        let (exit, error) = orca_error(
+            &harness,
+            &[
+                "worktree", "create", "--repo", &repo, "--name", name, "--json",
+            ],
+        )?;
+        assert_eq!(exit, Some(1), "{name}: {error}");
+        assert_eq!(error["code"], "invalid_argument", "{name}: {error}");
+    }
+    assert_eq!(
+        git(&repo_path, &["worktree", "list", "--porcelain"])?
+            .matches("worktree ")
+            .count(),
+        1,
+        "no checkout was created"
+    );
+    Ok(())
+}
+
+/// Item 9: a dirty checkout needs `--force`, and removal keeps the branch.
+#[test]
+fn dirty_worktree_removal_needs_force_and_keeps_the_branch() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    spawn_runtime(&mut harness)?;
+
+    let repo_path = harness.data_dir().join("dirty-repo");
+    init_repo(&repo_path)?;
+    let repo = add_repo(&harness, &repo_path)?;
+    let created = orca(
+        &harness,
+        &[
+            "worktree",
+            "create",
+            "--repo",
+            &repo,
+            "--name",
+            "dirty",
+            "--branch",
+            "feat/dirty",
+            "--json",
+        ],
+    )?;
+    let worktree = PathBuf::from(string_at(&created, "/worktree/path")?);
+    std::fs::write(worktree.join("untracked.txt"), "changes")?;
+
+    let (exit, error) = orca_error(
+        &harness,
+        &["worktree", "rm", "--worktree", "name:dirty", "--json"],
+    )?;
+    assert_eq!(
+        exit,
+        Some(1),
+        "a dirty checkout must not be removed: {error}"
+    );
+    assert!(worktree.exists(), "the checkout is still there");
+    assert!(
+        branch_names(&repo_path)?.contains(&"feat/dirty".to_owned()),
+        "the branch survived the refused removal"
+    );
+
+    orca(
+        &harness,
+        &[
+            "worktree",
+            "rm",
+            "--worktree",
+            "name:dirty",
+            "--force",
+            "--json",
+        ],
+    )?;
+    assert!(
+        !worktree.exists(),
+        "the forced removal deleted the checkout"
+    );
+    assert!(
+        branch_names(&repo_path)?.contains(&"feat/dirty".to_owned()),
+        "removal keeps the branch"
+    );
+    assert_eq!(
+        git(&repo_path, &["worktree", "list", "--porcelain"])?
+            .matches("worktree ")
+            .count(),
+        1,
+        "no stale administrative entry is left behind"
     );
     Ok(())
 }

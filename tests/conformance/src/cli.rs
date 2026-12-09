@@ -101,6 +101,17 @@ fn shell_words(input: &str) -> Vec<String> {
     words
 }
 
+/// Announce that a CLI-driven test was skipped because the stock CLI is not
+/// installed. The skip is loud, and `ORCA_RS_REQUIRE_CLI=1` turns it into a
+/// failure so a CI run cannot pass without ever exercising the CLI.
+pub fn skip_cli(reason: &str) -> Result<(), anyhow::Error> {
+    if std::env::var("ORCA_RS_REQUIRE_CLI").as_deref() == Ok("1") {
+        anyhow::bail!("ORCA_RS_REQUIRE_CLI=1 but the stock Orca CLI is unavailable: {reason}");
+    }
+    eprintln!("SKIPPED: {reason}");
+    Ok(())
+}
+
 /// Build a `Command` for the CLI, clearing the environment first.
 pub(crate) fn command(cli: &CliPaths, data_dir: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(&cli.node);

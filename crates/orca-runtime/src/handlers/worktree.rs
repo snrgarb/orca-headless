@@ -109,6 +109,9 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
     let activate = params::bool_or(&params, "activate", false)?;
 
     validate_ref_name(&branch)?;
+    if let Some(base) = &base_branch {
+        validate_base_ref(base)?;
+    }
 
     // Read everything from the store before the first `await`: a SQLite
     // connection must not be held across the thread hop that runs Git.
@@ -125,39 +128,10 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
                 ),
             ));
         }
-
-        // Idempotency: a retry with the same name or branch returns the
-        // existing worktree instead of creating a second one.
-        if let Some(existing) =
-            worktrees::find_by_name(connection, &repo.id, &name).map_err(selectors::store_error)?
-        {
-            return existing_response(connection, &existing);
-        }
-        if let Some(existing) = worktrees::find_by_branch(connection, &repo.id, &branch)
-            .map_err(selectors::store_error)?
-        {
-            return existing_response(connection, &existing);
-        }
-
         let target = context
             .workspaces_dir
             .join(dir_slug(&repo.name))
             .join(&name);
-        if target.exists() {
-            return Err(RpcError::new(
-                codes::INVALID_ARGUMENT,
-                format!("worktree path {} already exists", target.display()),
-            ));
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                RpcError::new(
-                    codes::INTERNAL_ERROR,
-                    format!("could not create {}: {error}", parent.display()),
-                )
-            })?;
-        }
-
         let base = base_branch
             .clone()
             .or_else(|| repo.base_ref.clone())
@@ -176,22 +150,61 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
         }
     };
 
+    // Serialise create per repo so check -> git -> insert is one step. The
+    // store is re-read after the lock is held, because a concurrent request
+    // may have created the same checkout while this one waited.
+    let lock = create_lock(&prepared.repo_id);
+    let _guard = lock.lock().await;
+
+    {
+        let store = open_store(&context)?;
+        let connection = store.connection();
+        if let Some(existing) = existing_for(connection, &prepared.repo_id, &name, &branch)? {
+            return existing_response(connection, &existing);
+        }
+    }
+
+    let repo_path = Path::new(&prepared.repo_path);
     let base = if prepared.base.is_empty() {
-        git::default_branch(Path::new(&prepared.repo_path)).await?
+        git::default_branch(repo_path).await?
     } else {
         prepared.base
     };
-    validate_ref_name(&base)?;
-    git::create_worktree(
-        Path::new(&prepared.repo_path),
-        &prepared.target,
-        &branch,
-        &base,
-    )
-    .await?;
+    if !git::commit_exists(repo_path, &base).await? {
+        return Err(params::invalid(
+            "baseBranch",
+            &format!("{base:?} does not name a commit"),
+        ));
+    }
 
-    let store = open_store(&context)?;
-    let connection = store.connection();
+    // A path without a store row is either an orphaned checkout of this same
+    // worktree (adopt it) or an unrelated directory (refuse clearly).
+    let adopted = if prepared.target.exists() {
+        if !git::registered_worktree(repo_path, &prepared.target, &branch).await? {
+            return Err(RpcError::new(
+                codes::INVALID_ARGUMENT,
+                format!(
+                    "worktree path {} already exists and is not a registered worktree of repo {} \
+                     on branch {branch:?}; move it aside or remove it",
+                    prepared.target.display(),
+                    prepared.repo_id
+                ),
+            ));
+        }
+        true
+    } else {
+        if let Some(parent) = prepared.target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                RpcError::new(
+                    codes::INTERNAL_ERROR,
+                    format!("could not create {}: {error}", parent.display()),
+                )
+            })?;
+        }
+        git::create_worktree(repo_path, &prepared.target, &branch, &base).await?;
+        false
+    };
+
     let id = worktree_id(&prepared.repo_id, &prepared.target);
     let target_text = prepared.target.display().to_string();
     let new = NewWorktree {
@@ -205,10 +218,21 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
         parent_worktree_id: prepared.parent_id.as_deref(),
         created_at: time::now_millis(),
     };
-    let row = match worktrees::insert(connection, &new) {
+    let inserted = {
+        let store = open_store(&context)?;
+        worktrees::insert(store.connection(), &new)
+    };
+    let row = match inserted {
         Ok(row) => row,
         Err(error) => {
-            // Another request may have won the race; return its row.
+            // Do not leave an orphaned checkout behind when the row cannot be
+            // written; the next retry can then start from a clean state.
+            if !adopted {
+                let _ = git::remove_worktree(repo_path, &prepared.target, true).await;
+            }
+            let store = open_store(&context)?;
+            let connection = store.connection();
+            // Another runtime process may have won the race; its row wins.
             match worktrees::find_by_name(connection, &prepared.repo_id, &name)
                 .map_err(selectors::store_error)?
             {
@@ -217,10 +241,72 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
             }
         }
     };
+
+    let store = open_store(&context)?;
+    let connection = store.connection();
     if activate {
         worktrees::set_active(connection, &row.id).map_err(selectors::store_error)?;
     }
+    let row = worktrees::find_by_id(connection, &row.id)
+        .map_err(selectors::store_error)?
+        .ok_or_else(|| selector_gone(&row.id))?;
     existing_response(connection, &row)
+}
+
+/// Idempotency is exact: a retry returns the stored row only when both the
+/// name and the branch belong to that same row. Otherwise a mismatch is a
+/// conflict rather than a silent reuse of the wrong worktree.
+fn existing_for(
+    connection: &Connection,
+    repo_id: &str,
+    name: &str,
+    branch: &str,
+) -> Result<Option<WorktreeRow>, RpcError> {
+    let by_name =
+        worktrees::find_by_name(connection, repo_id, name).map_err(selectors::store_error)?;
+    let by_branch =
+        worktrees::find_by_branch(connection, repo_id, branch).map_err(selectors::store_error)?;
+    match (by_name, by_branch) {
+        (None, None) => Ok(None),
+        (Some(a), Some(b)) if a.id == b.id => Ok(Some(a)),
+        (Some(a), Some(b)) => Err(conflict(format!(
+            "worktree name {name:?} belongs to {} on branch {:?}, while branch {branch:?} belongs \
+             to {}",
+            a.id, a.branch, b.id
+        ))),
+        (Some(a), None) => Err(conflict(format!(
+            "worktree name {name:?} already exists in this repo as {} on branch {:?}; refusing to \
+             reuse it for branch {branch:?}",
+            a.id, a.branch
+        ))),
+        (None, Some(b)) => Err(conflict(format!(
+            "branch {branch:?} is already checked out by worktree {:?} ({}); a branch cannot be \
+             checked out twice, and the name {name:?} does not match it",
+            b.name, b.id
+        ))),
+    }
+}
+
+fn conflict(message: String) -> RpcError {
+    RpcError::new(codes::INVALID_ARGUMENT, message)
+}
+
+/// One async mutex per repo, so concurrent creates serialise instead of racing
+/// Git and the store. The map only grows with the number of repos.
+fn create_lock(repo_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio::sync::Mutex as AsyncMutex;
+
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(repo_id.to_owned())
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone()
 }
 
 async fn remove(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
@@ -301,10 +387,31 @@ async fn activate(context: HandlerContext, params: Option<Value>) -> Result<Valu
     Ok(json!({"worktree": worktree_json(connection, &updated)?}))
 }
 
+/// One entry per stored parent link, in the shape the CLI's own lineage schema
+/// reads. A root worktree has no parent and contributes no entry.
 async fn lineage_list(context: HandlerContext, _params: Option<Value>) -> Result<Value, RpcError> {
     let store = open_store(&context)?;
-    let installation = installation_id(store.connection())?;
-    Ok(json!({"entries": [], "installationId": installation}))
+    let connection = store.connection();
+    let installation = installation_id(connection)?;
+    let rows = worktrees::list(connection, None).map_err(selectors::store_error)?;
+    let entries: Vec<Value> = rows
+        .iter()
+        .filter_map(|row| {
+            let parent_id = row.parent_worktree_id.as_deref()?;
+            let parent_instance = rows
+                .iter()
+                .find(|candidate| candidate.id == parent_id)
+                .map(|parent| parent.identity_key.as_str())
+                .unwrap_or(parent_id);
+            Some(json!({
+                "worktreeId": row.id,
+                "worktreeInstanceId": row.identity_key,
+                "parentWorktreeId": parent_id,
+                "parentWorktreeInstanceId": parent_instance,
+            }))
+        })
+        .collect();
+    Ok(json!({"entries": entries, "installationId": installation}))
 }
 
 async fn resolve_caller_parent(
@@ -412,6 +519,21 @@ fn validate_dir_name(name: &str) -> Result<(), RpcError> {
 /// option, and so the error names the request field.
 fn validate_ref_name(name: &str) -> Result<(), RpcError> {
     validate_ref("branch", name)
+}
+
+/// A base may be a rev expression (`HEAD~1`, `main^`, a sha), so only the
+/// shape that could be read as an option or injected as a path is rejected
+/// here; `git rev-parse --verify --end-of-options` then checks it resolves.
+fn validate_base_ref(name: &str) -> Result<(), RpcError> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(params::invalid("baseBranch", "is not a valid Git revision"));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_ref(field: &str, name: &str) -> Result<(), RpcError> {
