@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "PTY daemon for the orca-rs runtime (skeleton; OR-03 fills it in)"
+description = "PTY daemon and client for the orca-rs runtime"
 
 [lib]
 name = "orca_ptyd"
@@ -14,3 +14,22 @@ path = "src/lib.rs"
 [[bin]]
 name = "orca-ptyd"
 path = "src/bin/orca-ptyd.rs"
+
+[dependencies]
+anyhow.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+nix.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
