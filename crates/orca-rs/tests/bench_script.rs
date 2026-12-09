@@ -77,6 +77,26 @@ fn temp_dir_entries(tmp: &Path) -> Result<Vec<String>> {
 }
 
 #[test]
+fn the_orcad_probe_counts_only_this_users_processes() -> Result<()> {
+    let script = repo_root().join("packaging/bench/bench_client_test.py");
+    let output = Command::new("python3")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .context("run the bench_client unit checks")?;
+    if !output.status.success() {
+        bail!(
+            "bench_client_test.py failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn quick_benchmark_writes_the_table_and_json() -> Result<()> {
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_orca-rs"));
     let binary_dir = binary.parent().context("binary directory")?.to_path_buf();

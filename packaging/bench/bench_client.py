@@ -106,9 +106,9 @@ class RuntimeClient:
 # ---------------------------------------------------------------------------
 
 
-def read_rss(pid):
+def read_rss(pid, proc_root="/proc"):
     try:
-        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as handle:
+        with open(os.path.join(proc_root, str(pid), "status"), "r", encoding="utf-8") as handle:
             for line in handle:
                 if line.startswith("VmRSS:"):
                     return int(line.split()[1]) * 1024
@@ -117,13 +117,21 @@ def read_rss(pid):
     return None
 
 
-def process_cmdline(pid):
+def process_cmdline(pid, proc_root="/proc"):
     try:
-        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as handle:
             raw = handle.read()
     except (FileNotFoundError, ProcessLookupError):
         return []
     return [part.decode(errors="replace") for part in raw.split(b"\0") if part]
+
+
+def process_uid(pid, proc_root="/proc"):
+    """The owning uid of `/proc/<pid>`, or `None` when it is gone."""
+    try:
+        return os.stat(os.path.join(proc_root, str(pid))).st_uid
+    except OSError:
+        return None
 
 
 def find_ptyd(data_dir):
@@ -453,32 +461,66 @@ def cleanup_workdir(workdir):
 # orcad comparison (opt-in, read-only)
 # ---------------------------------------------------------------------------
 
-# Process role -> command-line marker. The marker is used only to classify a
-# process; the command line itself is never recorded, because orcad's carries
-# the pairing address and IPs.
+# Process role -> the script path that identifies it. Matching the full
+# `.../orcad/<name>` path (not a bare substring) keeps a shell command that
+# merely mentions `session-scanner`, or an unrelated `--supervise` flag, out of
+# the comparison. The command line itself is never recorded, because orcad's
+# carries the pairing address and IPs.
 ORCAD_ROLES = (
-    ("orcad-server.js", "orcad-server"),
-    ("daemon-entry.js", "pty-daemon"),
-    ("--supervise", "supervisor"),
-    ("session-scanner", "session-scanner"),
+    ("/orcad/orcad-server.js", "orcad-server"),
+    ("/orcad/daemon-entry.js", "pty-daemon"),
+    ("/orcad/session-scanner-service-entry.js", "session-scanner"),
 )
 
 
-def find_orcad_processes():
-    """Every orcad process's role and RSS. Command lines are redacted."""
+def classify_orcad_role(args):
+    """The orcad role for one command line, or None when it is not orcad."""
+    for argument in args:
+        for marker, label in ORCAD_ROLES:
+            if argument.endswith(marker):
+                return label
+        if argument.endswith("/orcad/out/cli/index.js"):
+            # The supervisor wrapper counts only when it really serves.
+            if "serve" in args and "--supervise" in args:
+                return "supervisor"
+    return None
+
+
+def redact_home(text, home=None):
+    """Replace the current user's home path with `~` in an error message."""
+    if not text:
+        return text
+    home = os.path.expanduser("~") if home is None else home
+    if home and home != "/":
+        return text.replace(home, "~")
+    return text
+
+
+def find_orcad_processes(proc_root="/proc", uid=None, owned_by=None):
+    """Every orcad process owned by this user: role and RSS.
+
+    On a multi-user host another account's orcad is a different runtime with a
+    different pairing address and socket, so counting it makes the comparison
+    meaningless. `owned_by(pid)` is an injection seam for tests, because a fake
+    `/proc` fixture cannot carry real ownership without root.
+    """
+    if uid is None:
+        uid = os.geteuid()
+    if owned_by is None:
+        owned_by = lambda pid: process_uid(pid, proc_root)
     found = []
-    for entry in os.scandir("/proc"):
+    for entry in os.scandir(proc_root):
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
-        args = process_cmdline(pid)
-        if not args:
+        if owned_by(pid) != uid:
             continue
-        line = " ".join(args)
-        role = next((label for marker, label in ORCAD_ROLES if marker in line), None)
+        args = process_cmdline(pid, proc_root)
+        role = classify_orcad_role(args)
         if role is None:
             continue
-        found.append({"pid": pid, "role": role, "rssBytes": read_rss(pid)})
+        found.append({"pid": pid, "role": role, "rssBytes": read_rss(pid, proc_root)})
+    found.sort(key=lambda row: row["pid"])
     return found
 
 
@@ -489,7 +531,7 @@ def orcad_status_latency(home, calls):
         with open(runtime_file, "r", encoding="utf-8") as handle:
             info = json.load(handle)
     except (FileNotFoundError, json.JSONDecodeError) as error:
-        return None, f"no readable {runtime_file}: {error}"
+        return None, redact_home(f"no readable {runtime_file}: {error}")
     endpoint = None
     for transport in info.get("transports", []):
         if transport.get("kind") == "unix":
@@ -502,7 +544,9 @@ def orcad_status_latency(home, calls):
         for _ in range(calls):
             samples.append(timed_call(client, "status.get"))
     except (OSError, RuntimeError) as error:
-        return None, f"could not query the live orcad socket read-only: {error}"
+        return None, redact_home(
+            f"could not query the live orcad socket read-only: {error}"
+        )
     return summarize(samples), None
 
 
@@ -523,6 +567,20 @@ def measure_orcad(calls):
 # ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
+
+
+def write_new_file(path, text):
+    """Create a result file, refusing to replace one that already exists.
+
+    `x` makes the existence check and the create one atomic step, so a
+    concurrent writer cannot slip a file in between; the old `w` opened for
+    truncation before checking.
+    """
+    try:
+        with open(path, "x", encoding="utf-8") as handle:
+            handle.write(text)
+    except FileExistsError:
+        raise SystemExit(f"bench_client: refusing to overwrite {path}") from None
 
 
 def megabytes(value):
@@ -618,12 +676,12 @@ def main():
         }
         text = markdown(report)
         if args.json_out:
-            with open(args.json_out, "w", encoding="utf-8") as handle:
-                json.dump(report, handle, indent=2, sort_keys=True)
-                handle.write("\n")
+            write_new_file(
+                args.json_out,
+                json.dumps(report, indent=2, sort_keys=True) + "\n",
+            )
         if args.markdown_out:
-            with open(args.markdown_out, "w", encoding="utf-8") as handle:
-                handle.write(text)
+            write_new_file(args.markdown_out, text)
     finally:
         # Runs for a normal exit, an error, Ctrl-C, SIGTERM and SIGHUP, so an
         # interrupted run never leaves a temp dir or a process behind.
