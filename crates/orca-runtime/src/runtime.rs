@@ -424,6 +424,7 @@ mod tests {
         let socket_path = dir.path().join(crate::config::DEFAULT_SOCKET_NAME);
         let config = Config {
             data_dir: dir.path().to_path_buf(),
+            workspaces_dir: dir.path().join("workspaces"),
             server: crate::config::ServerSection::default(),
             logging: crate::config::LoggingSection::default(),
             websocket: Some(crate::config::WebSocketSection {
