@@ -1,11 +1,12 @@
-//! The orca-rs CLI: `serve`, `pair` and `devices`.
+//! The orca-rs CLI: `serve`, `pair`, `devices` and `cutover`.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
+mod cutover;
 mod rpc;
 
 const USAGE: &str = "\
@@ -16,6 +17,7 @@ USAGE:
     orca-rs pair [--scope runtime] [--address <ip|host>]
     orca-rs devices list
     orca-rs devices revoke <device-id>
+    orca-rs cutover --enable|--disable|--status [--shim-dir <dir>] [--dry-run]
 
 OPTIONS:
     --data-dir <path>   Where orca-runtime.json and the socket go.
@@ -27,6 +29,8 @@ OPTIONS:
     --scope <scope>     Pairing scope; orca-rs supports `runtime` only.
     --address <host>    Advertise this host (IP or hostname) in the pairing link,
                         keeping the runtime's published port.
+    --shim-dir <dir>    Cutover shim directory (default ~/.config/orca-rs/cutover/bin).
+    --dry-run           Print what `cutover --enable/--disable` would do, write nothing.
     -h, --help          Print this help.
 ";
 
@@ -41,6 +45,7 @@ async fn main() -> Result<()> {
         Invocation::Serve(options) => serve(options).await,
         Invocation::Pair(options) => pair(options).await,
         Invocation::Devices(command) => devices(command).await,
+        Invocation::Cutover(options) => cutover(options),
     }
 }
 
@@ -49,6 +54,7 @@ enum Invocation {
     Serve(ServeOptions),
     Pair(PairOptions),
     Devices(DevicesCommand),
+    Cutover(CutoverOptions),
     Help,
 }
 
@@ -69,6 +75,32 @@ struct PairOptions {
 enum DevicesCommand {
     List,
     Revoke(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CutoverOptions {
+    action: CutoverAction,
+    shim_dir: Option<PathBuf>,
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutoverAction {
+    Enable,
+    Disable,
+    Status,
+}
+
+/// Turn overriding of the stock CLI on or off, or report its state (D7).
+fn cutover(options: CutoverOptions) -> Result<()> {
+    let home =
+        std::env::var_os("HOME").context("HOME is not set; cutover needs your home folder")?;
+    let paths = cutover::CutoverPaths::resolve(Path::new(&home), options.shim_dir.as_deref());
+    match options.action {
+        CutoverAction::Enable => cutover::enable(&paths, options.dry_run),
+        CutoverAction::Disable => cutover::disable(&paths, options.dry_run),
+        CutoverAction::Status => cutover::status(&paths),
+    }
 }
 
 async fn serve(options: ServeOptions) -> Result<()> {
@@ -247,6 +279,7 @@ fn parse(args: &[String]) -> Result<Invocation> {
         "serve" => parse_serve(&args[1..]).map(Invocation::Serve),
         "pair" => parse_pair(&args[1..]).map(Invocation::Pair),
         "devices" => parse_devices(&args[1..]).map(Invocation::Devices),
+        "cutover" => parse_cutover(&args[1..]).map(Invocation::Cutover),
         "-h" | "--help" | "help" => Ok(Invocation::Help),
         other => bail!("unknown command {other:?}\n\n{USAGE}"),
     }
@@ -304,6 +337,50 @@ fn parse_pair(args: &[String]) -> Result<PairOptions> {
     Ok(options)
 }
 
+fn parse_cutover(args: &[String]) -> Result<CutoverOptions> {
+    let mut selected: Option<CutoverAction> = None;
+    let mut shim_dir = None;
+    let mut dry_run = false;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
+        let action = match argument.as_str() {
+            "--enable" => Some(CutoverAction::Enable),
+            "--disable" => Some(CutoverAction::Disable),
+            "--status" => Some(CutoverAction::Status),
+            "--dry-run" => {
+                dry_run = true;
+                None
+            }
+            "--shim-dir" => {
+                shim_dir = Some(PathBuf::from(next_value(args, &mut index)?));
+                None
+            }
+            other => {
+                if let Some(value) = other.strip_prefix("--shim-dir=") {
+                    shim_dir = Some(PathBuf::from(value));
+                    None
+                } else {
+                    bail!("unknown argument {other:?}\n\n{USAGE}");
+                }
+            }
+        };
+        if let Some(action) = action {
+            if selected.is_some() {
+                bail!("use exactly one of --enable, --disable or --status");
+            }
+            selected = Some(action);
+        }
+        index += 1;
+    }
+    let action = selected.context("cutover needs --enable, --disable or --status")?;
+    Ok(CutoverOptions {
+        action,
+        shim_dir,
+        dry_run,
+    })
+}
+
 fn parse_devices(args: &[String]) -> Result<DevicesCommand> {
     match args {
         [command] if command == "list" => Ok(DevicesCommand::List),
@@ -333,6 +410,35 @@ fn set_source_policy(options: &mut ServeOptions, refuse_public: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::escaped_name;
+    use super::{parse, parse_cutover, CutoverAction, Invocation};
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn cutover_needs_exactly_one_action() {
+        assert!(parse_cutover(&args(&[])).is_err());
+        assert!(parse_cutover(&args(&["--enable", "--status"])).is_err());
+        let enable = parse_cutover(&args(&["--enable"])).unwrap();
+        assert_eq!(enable.action, CutoverAction::Enable);
+        assert!(!enable.dry_run && enable.shim_dir.is_none());
+        let status = parse_cutover(&args(&["--status", "--shim-dir=/tmp/s"])).unwrap();
+        assert_eq!(status.action, CutoverAction::Status);
+        assert_eq!(status.shim_dir.unwrap().to_str(), Some("/tmp/s"));
+        let dry = parse_cutover(&args(&["--disable", "--dry-run"])).unwrap();
+        assert!(dry.dry_run);
+    }
+
+    #[test]
+    fn cutover_is_a_subcommand() {
+        match parse(&args(&["cutover", "--status"])).unwrap() {
+            Invocation::Cutover(options) => {
+                assert_eq!(options.action, CutoverAction::Status)
+            }
+            other => panic!("expected cutover, got {other:?}"),
+        }
+    }
 
     #[test]
     fn device_names_cannot_write_control_sequences() {

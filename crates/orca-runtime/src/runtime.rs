@@ -83,6 +83,7 @@ pub async fn serve(config: Config) -> Result<()> {
         data_dir: data_dir.clone(),
         workspaces_dir: config.workspaces_dir.clone(),
         hooks: hooks.clone(),
+        ptyd_systemd_scope: config.server.ptyd_systemd_scope,
     });
 
     let websocket = match &config.websocket {
