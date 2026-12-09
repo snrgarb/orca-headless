@@ -246,6 +246,7 @@ async fn launch_worker(
             outcome: None,
             error: None,
             auto_release_at: None,
+            assignee_pane_key: Some(pane_key.clone()),
             created_at: now,
             updated_at: now,
         };

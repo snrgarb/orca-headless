@@ -263,6 +263,14 @@ pub const MIGRATIONS: &[Migration] = &[
 
               ALTER TABLE orchestration_requests ADD COLUMN params_hash TEXT;",
     },
+    Migration {
+        version: 7,
+        name: "0007_dispatch_assignee_pane_key",
+        // The pane key is the secret half of the sender binding. Store it with
+        // the Dispatch so a report can be checked after the assignee's terminal
+        // row is gone, without falling back to the public handle.
+        sql: "ALTER TABLE orchestration_dispatches ADD COLUMN assignee_pane_key TEXT;",
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -341,13 +349,13 @@ mod tests {
     fn open_applies_the_initial_migration_once() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let store = Store::open_in(dir.path())?;
-        assert_eq!(store.schema_version()?, 6);
+        assert_eq!(store.schema_version()?, 7);
         assert!(store.path().is_file());
 
         // A second open is a no-op, not a re-run.
         drop(store);
         let reopened = Store::open_in(dir.path())?;
-        assert_eq!(reopened.schema_version()?, 6);
+        assert_eq!(reopened.schema_version()?, 7);
 
         for table in [
             "runtime_meta",
@@ -394,7 +402,7 @@ mod tests {
             .collect();
         for handle in handles {
             let version = handle.join().expect("thread joined").expect("open store");
-            assert_eq!(version.expect("schema version"), 6);
+            assert_eq!(version.expect("schema version"), 7);
         }
     }
 }

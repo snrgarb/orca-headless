@@ -1211,6 +1211,254 @@ fn tc09f_worker_done_is_bound_to_the_assignee_and_replayed_without_writes() -> R
 }
 
 // ---------------------------------------------------------------------------
+// TC-09p: a duplicate worker_done is a receipt the stock CLI can print
+// ---------------------------------------------------------------------------
+
+/// Send a `worker_done` through the stock CLI, the way a worker's shell does.
+fn cli_worker_done(
+    harness: &Harness,
+    task: &str,
+    dispatch: &str,
+    from: &str,
+    pane_key: &str,
+) -> Result<orca_conformance::harness::CliOutput> {
+    let args: Vec<String> = [
+        "orchestration",
+        "send",
+        "--from",
+        from,
+        "--type",
+        "worker_done",
+        "--subject",
+        "done",
+        "--body",
+        "did it.",
+        "--task-id",
+        task,
+        "--dispatch-id",
+        dispatch,
+        "--outcome",
+        "succeeded",
+        "--json",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    harness.run_cli_with_env(&args, &[("ORCA_PANE_KEY".to_string(), pane_key.to_owned())])
+}
+
+#[test]
+fn tc09p_a_duplicate_worker_done_is_a_receipt_the_cli_can_print() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "idle")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "duplicate receipts")?;
+    let task = task_create(&harness, &fixture, "Report twice.", "Duplicate")?;
+    let started = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-start",
+            "--task",
+            &task,
+            "--agent",
+            "claude",
+            "--worktree",
+            &format!("id:{}", fixture.worktree_id),
+            "--from",
+            &fixture.coordinator,
+            "--timeout-ms",
+            "30000",
+            "--json",
+        ],
+    )?;
+    let dispatch = string_at(&started, "/dispatchId")?.to_owned();
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    let handle = string_at(&shown, "/terminal")?.to_owned();
+    let pane_key = pane_key_for(&harness, &handle)?;
+
+    let first = cli_worker_done(&harness, &task, &dispatch, &handle, &pane_key)?;
+    assert!(
+        first.status.success(),
+        "the first worker_done must exit 0: stdout {} stderr {}",
+        first.stdout,
+        first.stderr
+    );
+    let first = first.json()?;
+    assert_eq!(first["ok"], true, "{first}");
+    // The stock formatter flattens the receipt: `lifecycle` is the action and
+    // `messageId` the id of the stored message. It throws when the receipt has
+    // no `message`, `relay` or `messages`.
+    assert_eq!(first["result"]["lifecycle"], "settled", "{first}");
+    let message_id = first["result"]["messageId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .context("the receipt has no messageId")?
+        .to_owned();
+
+    // A duplicate before the release must also exit 0 and name the original
+    // message: the stock formatter needs `message.id` and throws without it.
+    let before = cli_worker_done(&harness, &task, &dispatch, &handle, &pane_key)?;
+    assert!(
+        before.status.success(),
+        "a duplicate before release must exit 0: stdout {} stderr {}",
+        before.stdout,
+        before.stderr
+    );
+    let before = before.json()?;
+    assert_eq!(before["ok"], true, "{before}");
+    assert_eq!(before["result"]["lifecycle"], "settled", "{before}");
+    assert_eq!(
+        before["result"]["messageId"],
+        message_id.as_str(),
+        "{before}"
+    );
+
+    let released = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-release",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    assert_eq!(released["state"], "released", "{released}");
+
+    // After the release the terminal row is gone; the stored assignee pane key
+    // still proves the sender, so the replay is the same duplicate receipt.
+    let after = cli_worker_done(&harness, &task, &dispatch, &handle, &pane_key)?;
+    assert!(
+        after.status.success(),
+        "a duplicate after release must exit 0: stdout {} stderr {}",
+        after.stdout,
+        after.stderr
+    );
+    let after = after.json()?;
+    assert_eq!(after["ok"], true, "{after}");
+    assert_eq!(after["result"]["lifecycle"], "settled", "{after}");
+    assert_eq!(after["result"]["messageId"], message_id.as_str(), "{after}");
+
+    // The duplicate did not re-apply the report: the task is still completed.
+    let tasks = orca(
+        &harness,
+        &[
+            "orchestration",
+            "task-list",
+            "--from",
+            &fixture.coordinator,
+            "--json",
+        ],
+    )?;
+    let status = tasks["tasks"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == task.as_str()))
+        .and_then(|row| row["status"].as_str());
+    assert_eq!(status, Some("completed"), "{tasks}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TC-09q: a report from the public handle alone is refused once the row is gone
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tc09q_a_report_from_the_handle_alone_is_refused_without_the_terminal_row() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let node = harness.cli().node.clone();
+    let js = harness.cli().js.clone();
+    let fakes = install_agent(harness.data_dir(), &node, &js, "idle")?;
+    spawn_runtime(&mut harness, &fakes)?;
+    let fixture = fixture(&harness)?;
+    run_create(&harness, &fixture, "stored pane key")?;
+    let task = task_create(&harness, &fixture, "Bind to the stored key.", "Bind")?;
+    let started = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-start",
+            "--task",
+            &task,
+            "--agent",
+            "claude",
+            "--worktree",
+            &format!("id:{}", fixture.worktree_id),
+            "--from",
+            &fixture.coordinator,
+            "--timeout-ms",
+            "30000",
+            "--json",
+        ],
+    )?;
+    let dispatch = string_at(&started, "/dispatchId")?.to_owned();
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    let handle = string_at(&shown, "/terminal")?.to_owned();
+    // Wait for the fake to carry the pane key, then remove the terminal row.
+    let _ = pane_key_for(&harness, &handle)?;
+    let _ = orca(
+        &harness,
+        &["terminal", "close", "--terminal", &handle, "--json"],
+    )?;
+    let listed = orca(&harness, &["terminal", "list", "--json"])?;
+    assert!(
+        !listed["terminals"]
+            .as_array()
+            .map(|rows| rows.iter().any(|row| row["handle"] == handle.as_str()))
+            .unwrap_or(false),
+        "the assignee row must be gone before the report: {listed}"
+    );
+
+    // `from` is public in worker-list, and the old fallback would accept it
+    // now that the terminal row is gone. The stored pane key has no fallback.
+    let sent = raw(
+        &harness,
+        "orchestration.send",
+        json!({
+            "from": handle,
+            "type": "worker_done",
+            "payload": {"taskId": task, "dispatchId": dispatch, "outcome": "succeeded"},
+        }),
+        contract(),
+    )?
+    .map_err(|error| anyhow::anyhow!("send failed: {error}"))?;
+    assert_eq!(sent["lifecycle"]["action"], "rejected", "{sent}");
+    assert_eq!(sent["lifecycle"]["code"], "sender_not_assignee", "{sent}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // TC-09g: release closes only a settled, unkept worker
 // ---------------------------------------------------------------------------
 

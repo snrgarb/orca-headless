@@ -83,6 +83,9 @@ pub struct DispatchRow {
     pub error: Option<String>,
     /// When the monitor may close this settled worker's terminal (milliseconds).
     pub auto_release_at: Option<i64>,
+    /// The assignee terminal's pane key at dispatch time, the secret half of
+    /// the `worker_done` sender binding. `None` on rows from before migration 7.
+    pub assignee_pane_key: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -361,8 +364,8 @@ pub fn insert_dispatch(connection: &Connection, dispatch: &DispatchRow) -> rusql
         "INSERT INTO orchestration_dispatches
              (id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
               agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-              auto_release_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+              auto_release_at, assignee_pane_key, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             dispatch.id,
             dispatch.run_id,
@@ -378,6 +381,7 @@ pub fn insert_dispatch(connection: &Connection, dispatch: &DispatchRow) -> rusql
             dispatch.outcome,
             dispatch.error,
             dispatch.auto_release_at,
+            dispatch.assignee_pane_key,
             dispatch.created_at,
             dispatch.updated_at,
         ],
@@ -390,7 +394,7 @@ pub fn find_dispatch(connection: &Connection, id: &str) -> rusqlite::Result<Opti
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    auto_release_at, created_at, updated_at
+                    auto_release_at, assignee_pane_key, created_at, updated_at
              FROM orchestration_dispatches WHERE id = ?1",
             [id],
             read_dispatch,
@@ -406,7 +410,7 @@ pub fn dispatch_for_task(
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    auto_release_at, created_at, updated_at
+                    auto_release_at, assignee_pane_key, created_at, updated_at
              FROM orchestration_dispatches WHERE task_id = ?1
              ORDER BY created_at DESC LIMIT 1",
             [task_id],
@@ -427,7 +431,7 @@ pub fn current_active_dispatch(
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    auto_release_at, created_at, updated_at
+                    auto_release_at, assignee_pane_key, created_at, updated_at
              FROM orchestration_dispatches
              WHERE task_id = ?1 AND status IN ('starting', 'running', 'dispatched')
              ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -447,7 +451,7 @@ pub fn other_active_dispatch(
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    auto_release_at, created_at, updated_at
+                    auto_release_at, assignee_pane_key, created_at, updated_at
              FROM orchestration_dispatches
              WHERE task_id = ?1 AND id != ?2
                AND status IN ('starting', 'running', 'dispatched')
@@ -466,7 +470,7 @@ pub fn dispatch_for_terminal(
         .query_row(
             "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                     agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                    auto_release_at, created_at, updated_at
+                    auto_release_at, assignee_pane_key, created_at, updated_at
              FROM orchestration_dispatches WHERE terminal_handle = ?1 OR assignee_handle = ?1
              ORDER BY created_at DESC LIMIT 1",
             [handle],
@@ -482,7 +486,7 @@ pub fn list_dispatches(
     let mut statement = connection.prepare(
         "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                 agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                auto_release_at, created_at, updated_at
+                auto_release_at, assignee_pane_key, created_at, updated_at
          FROM orchestration_dispatches WHERE (?1 IS NULL OR run_id = ?1)
          ORDER BY created_at ASC, id ASC",
     )?;
@@ -494,7 +498,7 @@ pub fn active_dispatches(connection: &Connection) -> rusqlite::Result<Vec<Dispat
     let mut statement = connection.prepare(
         "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
                 agent, terminal_handle, agent_session_id, keep_open, outcome, error,
-                auto_release_at, created_at, updated_at
+                auto_release_at, assignee_pane_key, created_at, updated_at
          FROM orchestration_dispatches
          WHERE status IN ('starting', 'running', 'dispatched')
          ORDER BY created_at ASC, id ASC",
@@ -605,8 +609,9 @@ fn read_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRow> {
         outcome: row.get(11)?,
         error: row.get(12)?,
         auto_release_at: row.get(13)?,
-        created_at: row.get(14)?,
-        updated_at: row.get(15)?,
+        assignee_pane_key: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
     })
 }
 
@@ -777,6 +782,29 @@ pub fn has_message_of_type(
         |row| row.get(0),
     )?;
     Ok(count > 0)
+}
+
+/// The stored report message for a Dispatch, newest first.
+///
+/// A duplicate `worker_done` answers with the original message, as stock does,
+/// so the CLI formatter can print a `messageId` instead of crashing on a
+/// receipt that has neither `message`, `relay` nor `messages`.
+pub fn latest_worker_done_message(
+    connection: &Connection,
+    dispatch_id: &str,
+) -> rusqlite::Result<Option<MessageRow>> {
+    let payload_like = format!("%\"dispatchId\":\"{dispatch_id}\"%");
+    connection
+        .query_row(
+            "SELECT id, run_id, from_handle, to_handle, kind, subject, body, payload,
+                    priority, thread_id, read, created_at
+             FROM orchestration_messages
+             WHERE kind = 'worker_done' AND (payload LIKE ?1 OR body LIKE ?1)
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [payload_like],
+            read_message,
+        )
+        .optional()
 }
 
 pub fn delete_messages(connection: &Connection) -> rusqlite::Result<usize> {

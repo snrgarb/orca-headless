@@ -675,20 +675,17 @@ fn check_report(
         )));
     }
 
-    // Bind the sender the way stock `L6n` does: when the assignee has a pane
-    // key, the report must carry a non-empty sender pane key that matches it.
-    // There is deliberately no fallback to `from`: the handle is public in
-    // `worker-list`, so a lookup based on it would let anyone forge a report.
-    let assignee_pane = match dispatch.assignee_handle.as_deref() {
-        Some(handle) => orca_store::terminals::find(connection, handle)
-            .map_err(store_error)?
-            .map(|terminal| terminal.pane_key),
-        None => None,
-    };
+    // Bind the sender the way stock `L6n` does: the report must carry a
+    // non-empty sender pane key that matches the key recorded with the
+    // Dispatch at start. There is deliberately no fallback to `from`: the
+    // handle is public in `worker-list`, so a lookup based on it would let
+    // anyone forge a report, and the assignee terminal row may be gone by the
+    // time a late report arrives.
+    let assignee_pane = dispatch.assignee_pane_key.as_deref();
     let sender_pane = report.sender_pane.filter(|pane| !pane.is_empty());
-    let bound = match assignee_pane.as_deref() {
+    let bound = match assignee_pane {
         Some(pane) => sender_pane.is_some_and(|sender| pane_keys_match(pane, sender)),
-        None => dispatch.assignee_handle.as_deref() == Some(report.from),
+        None => false,
     };
     if !bound {
         // Never echo the assignee's pane key: it is the secret half of the
@@ -723,7 +720,16 @@ fn check_report(
             && task.status == expected
             && dispatch.outcome.as_deref() == Some(outcome));
     if already_settled {
+        // Return the stored report message, not only the lifecycle: the stock
+        // send formatter reads `message.id` and throws if the receipt has
+        // neither `message`, `relay` nor `messages`. The dispatch id is a
+        // stable fallback for a row whose message was pruned with its run.
+        let message = orchestration::latest_worker_done_message(connection, &dispatch.id)
+            .map_err(store_error)?
+            .map(|message| message_json(&message))
+            .unwrap_or_else(|| json!({ "id": dispatch.id }));
         return Ok(ReportCheck::Duplicate(json!({
+            "message": message,
             "lifecycle": {
                 "action": "settled",
                 "outcome": outcome,
