@@ -28,6 +28,9 @@ pub const TASK_STATUSES: &[&str] = &[
     "blocked",
 ];
 
+/// How long a settled idempotency receipt is kept for a replay.
+pub const REQUEST_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRow {
     pub id: String,
@@ -407,6 +410,49 @@ pub fn dispatch_for_task(
         .optional()
 }
 
+/// The newest Dispatch for a Task that can still receive a worker report.
+///
+/// Stock's `pnt` picks the latest `pending`/`dispatched` dispatch, which is how
+/// a late report from a superseded worker is recognised as stale.
+pub fn current_active_dispatch(
+    connection: &Connection,
+    task_id: &str,
+) -> rusqlite::Result<Option<DispatchRow>> {
+    connection
+        .query_row(
+            "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
+                    agent, terminal_handle, agent_session_id, keep_open, outcome, error,
+                    created_at, updated_at
+             FROM orchestration_dispatches
+             WHERE task_id = ?1 AND status IN ('starting', 'running', 'dispatched')
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [task_id],
+            read_dispatch,
+        )
+        .optional()
+}
+
+/// Another live Dispatch on the same Task, stock's `jUs` guard.
+pub fn other_active_dispatch(
+    connection: &Connection,
+    task_id: &str,
+    exclude_id: &str,
+) -> rusqlite::Result<Option<DispatchRow>> {
+    connection
+        .query_row(
+            "SELECT id, run_id, task_id, status, assignee_handle, creator_handle, worktree_id,
+                    agent, terminal_handle, agent_session_id, keep_open, outcome, error,
+                    created_at, updated_at
+             FROM orchestration_dispatches
+             WHERE task_id = ?1 AND id != ?2
+               AND status IN ('starting', 'running', 'dispatched')
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![task_id, exclude_id],
+            read_dispatch,
+        )
+        .optional()
+}
+
 pub fn dispatch_for_terminal(
     connection: &Connection,
     handle: &str,
@@ -698,6 +744,24 @@ pub fn delete_messages(connection: &Connection) -> rusqlite::Result<usize> {
     connection.execute("DELETE FROM orchestration_messages", [])
 }
 
+/// True when a worker has a question that nobody has answered yet.
+///
+/// An idle agent waiting on an open `ask` is not a worker that gave up; stock
+/// never escalates a dispatch while its question is unanswered.
+pub fn has_pending_question(connection: &Connection, from_handle: &str) -> rusqlite::Result<bool> {
+    let count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM orchestration_messages question
+         WHERE question.kind = 'question' AND question.from_handle = ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM orchestration_messages reply
+               WHERE reply.thread_id = question.id AND reply.kind = 'reply'
+           )",
+        [from_handle],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 pub fn insert_delivery(
     connection: &Connection,
     id: &str,
@@ -858,6 +922,7 @@ pub fn begin_request(
     method: &str,
     now: i64,
 ) -> rusqlite::Result<bool> {
+    prune_requests(connection, now.saturating_sub(REQUEST_TTL_MS))?;
     let changed = connection.execute(
         "INSERT OR IGNORE INTO orchestration_requests
              (request_id, method, state, created_at, updated_at)
@@ -865,6 +930,18 @@ pub fn begin_request(
         params![request_id, method, now],
     )?;
     Ok(changed > 0)
+}
+
+/// Drop settled receipts older than `older_than_ms` milliseconds.
+///
+/// A pending receipt is never pruned: another caller may still be applying it,
+/// and dropping it would let the same request id run twice.
+pub fn prune_requests(connection: &Connection, older_than_ms: i64) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM orchestration_requests
+         WHERE state IN ('completed', 'failed') AND updated_at < ?1",
+        [older_than_ms],
+    )
 }
 
 pub fn finish_request(
@@ -877,8 +954,8 @@ pub fn finish_request(
 ) -> rusqlite::Result<()> {
     connection.execute(
         "UPDATE orchestration_requests
-         SET state = ?2, result = ?3, error = ?4, dispatch_id = COALESCE(?5, dispatch_id),
-             updated_at = ?6
+         SET state = ?2, result = COALESCE(?3, result), error = COALESCE(?4, error),
+             dispatch_id = COALESCE(?5, dispatch_id), updated_at = ?6
          WHERE request_id = ?1",
         params![
             request_id,
@@ -910,4 +987,60 @@ pub(crate) fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open_in(dir.path()).expect("open store");
+        (dir, store)
+    }
+
+    #[test]
+    fn a_settled_receipt_keeps_its_result_when_finished_again() {
+        let (_dir, store) = store();
+        let connection = store.connection();
+        assert!(begin_request(connection, "req-1", "orchestration.runCreate", 1).unwrap());
+        finish_request(
+            connection,
+            "req-1",
+            Some(r#"{"runId":"run_1"}"#),
+            None,
+            Some("dispatch_1"),
+            2,
+        )
+        .unwrap();
+        // The dispatch-id pass after the handler must not erase the result.
+        finish_request(connection, "req-1", None, None, None, 3).unwrap();
+        let row = find_request(connection, "req-1").unwrap().expect("stored");
+        assert_eq!(row.state, "completed");
+        assert_eq!(row.result.as_deref(), Some(r#"{"runId":"run_1"}"#));
+        assert_eq!(row.dispatch_id.as_deref(), Some("dispatch_1"));
+    }
+
+    #[test]
+    fn pruning_drops_old_settled_receipts_but_never_a_pending_one() {
+        let (_dir, store) = store();
+        let connection = store.connection();
+        assert!(begin_request(connection, "done", "orchestration.taskCreate", 1).unwrap());
+        finish_request(connection, "done", Some("{}"), None, None, 1).unwrap();
+        assert!(begin_request(connection, "pending", "orchestration.taskCreate", 1).unwrap());
+
+        let removed = prune_requests(connection, 1 + REQUEST_TTL_MS + 1).unwrap();
+        assert_eq!(removed, 1, "only the settled receipt is old enough");
+        assert!(find_request(connection, "done").unwrap().is_none());
+        assert!(find_request(connection, "pending").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_request_id_is_claimed_once() {
+        let (_dir, store) = store();
+        let connection = store.connection();
+        assert!(begin_request(connection, "req-1", "orchestration.send", 1).unwrap());
+        assert!(!begin_request(connection, "req-1", "orchestration.send", 2).unwrap());
+    }
 }
