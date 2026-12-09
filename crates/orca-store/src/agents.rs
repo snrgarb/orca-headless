@@ -221,6 +221,16 @@ pub fn append_event(
     Ok(())
 }
 
+/// Whether any hook event has been recorded for a session. `tui-idle` uses it
+/// to tell "no hooks wired yet" from "hooks working".
+pub fn has_events(connection: &Connection, session_id: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_events WHERE session_id = ?1)",
+        [session_id],
+        |row| row.get(0),
+    )
+}
+
 /// The most recent message-bearing events, oldest first, capped at `limit`.
 pub fn recent_messages(
     connection: &Connection,

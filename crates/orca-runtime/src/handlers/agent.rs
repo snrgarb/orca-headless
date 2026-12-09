@@ -392,7 +392,7 @@ async fn read(context: HandlerContext, params: Option<Value>) -> Result<Value, R
             })
         })
         .collect::<Vec<_>>();
-    entries.extend(transcript_entries(&row, &context.data_dir));
+    entries.extend(transcript_entries(&row));
     let mut result = json!({
         "orcaSessionId": row.id,
         "kind": "terminal",
@@ -405,25 +405,49 @@ async fn read(context: HandlerContext, params: Option<Value>) -> Result<Value, R
     Ok(result)
 }
 
-/// Turn entries from the agent's own transcript, when it wrote one under the
-/// runtime's data dir. Anything elsewhere is left alone: a hook may report a
-/// path, but the runtime only reads files it controls.
-fn transcript_entries(row: &agents::AgentSessionRow, data_dir: &std::path::Path) -> Vec<Value> {
+/// Turn entries from the agent's own transcript. A hook may report a path, but
+/// the runtime accepts only a `.jsonl` file that resolves (after symlinks and
+/// `..`) to a file under that agent's own transcripts root:
+///
+/// * claude: `~/.claude/projects/…`
+/// * codex: `~/.codex/sessions/…` and `~/.codex/archived_sessions/…`
+/// * opencode: `~/.local/share/opencode/storage/…`
+///
+/// Anything else — `/etc/passwd`, `~/.ssh/id_rsa`, a lexical `..` escape, a
+/// symlink out of the root — is never opened.
+fn transcript_entries(row: &agents::AgentSessionRow) -> Vec<Value> {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Vec::new();
+    };
+    transcript_entries_in(row, &home)
+}
+
+fn transcript_entries_in(row: &agents::AgentSessionRow, home: &std::path::Path) -> Vec<Value> {
     let Some(path) = row.transcript_path.as_deref() else {
         return Vec::new();
     };
     let path = std::path::Path::new(path);
-    if !path.starts_with(data_dir) || !path.is_file() {
+    if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
+        return Vec::new();
+    }
+    let Ok(candidate) = path.canonicalize() else {
+        return Vec::new();
+    };
+    let roots = transcript_roots(&row.agent, home);
+    if !roots.iter().any(|root| candidate.starts_with(root)) {
+        return Vec::new();
+    }
+    if !candidate.is_file() {
         return Vec::new();
     }
     const MAX_TRANSCRIPT_BYTES: u64 = 8 * 1024 * 1024;
-    let Ok(metadata) = path.metadata() else {
+    let Ok(metadata) = candidate.metadata() else {
         return Vec::new();
     };
     if metadata.len() > MAX_TRANSCRIPT_BYTES {
         return Vec::new();
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = std::fs::read_to_string(&candidate) else {
         return Vec::new();
     };
     text.lines()
@@ -446,6 +470,27 @@ fn transcript_entries(row: &agents::AgentSessionRow, data_dir: &std::path::Path)
                 .or_else(|| content_text(entry.get("message")?.get("content")?))?;
             Some(json!({ "kind": "message", "role": role, "text": text }))
         })
+        .collect()
+}
+
+/// The canonical transcript roots an agent may read, when they exist.
+fn transcript_roots(agent: &str, home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let candidates: Vec<std::path::PathBuf> = match agent {
+        "claude" => vec![home.join(".claude").join("projects")],
+        "codex" => vec![
+            home.join(".codex").join("sessions"),
+            home.join(".codex").join("archived_sessions"),
+        ],
+        "opencode" => vec![home
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("storage")],
+        _ => Vec::new(),
+    };
+    candidates
+        .into_iter()
+        .filter_map(|root| root.canonicalize().ok())
         .collect()
 }
 
@@ -595,9 +640,11 @@ mod tests {
     }
 
     #[test]
-    fn a_transcript_under_the_data_dir_becomes_entries() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("transcript.jsonl");
+    fn a_transcript_under_the_agents_root_becomes_entries() {
+        let home = tempfile::tempdir().expect("home");
+        let dir = home.path().join(".claude/projects/project");
+        std::fs::create_dir_all(&dir).expect("project dir");
+        let path = dir.join("transcript.jsonl");
         std::fs::write(
             &path,
             concat!(
@@ -608,7 +655,7 @@ mod tests {
         )
         .expect("write transcript");
         let entries: Vec<Value> =
-            transcript_entries(&session(Some(&path.display().to_string())), dir.path());
+            transcript_entries_in(&session(Some(&path.display().to_string())), home.path());
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["role"], "user");
         assert_eq!(entries[0]["text"], "hi");
@@ -617,13 +664,73 @@ mod tests {
     }
 
     #[test]
-    fn a_transcript_outside_the_data_dir_is_not_read() {
-        let dir = tempfile::tempdir().expect("temp dir");
+    fn transcripts_outside_the_agents_root_are_not_read() {
+        let home = tempfile::tempdir().expect("home");
         let outside = tempfile::tempdir().expect("outside");
         let path = outside.path().join("transcript.jsonl");
         std::fs::write(&path, "{\"role\":\"assistant\",\"text\":\"secret\"}\n").expect("write");
         assert!(
-            transcript_entries(&session(Some(&path.display().to_string())), dir.path()).is_empty()
+            transcript_entries_in(&session(Some(&path.display().to_string())), home.path())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sensitive_paths_are_rejected() {
+        let home = tempfile::tempdir().expect("home");
+        for path in ["/etc/passwd", "/etc/shadow", "/home/x/.ssh/id_rsa"] {
+            assert!(
+                transcript_entries_in(&session(Some(path)), home.path()).is_empty(),
+                "{path} must not be read"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dot_dot_escape_is_rejected() {
+        let home = tempfile::tempdir().expect("home");
+        let root = home.path().join(".claude/projects");
+        std::fs::create_dir_all(root.join("project")).expect("root");
+        std::fs::write(
+            home.path().join("secret.jsonl"),
+            "{\"role\":\"user\",\"text\":\"x\"}\n",
+        )
+        .expect("write");
+        // `root/project/../..` resolves to the home dir, outside the root.
+        let lexical = root.join("project").join("../../secret.jsonl");
+        assert!(
+            transcript_entries_in(&session(Some(&lexical.display().to_string())), home.path())
+                .is_empty(),
+            "a `..` escape must be rejected"
+        );
+    }
+
+    #[test]
+    fn a_symlink_out_of_the_agents_root_is_rejected() {
+        let home = tempfile::tempdir().expect("home");
+        let root = home.path().join(".claude/projects");
+        std::fs::create_dir_all(&root).expect("root");
+        let outside = home.path().join("outside.jsonl");
+        std::fs::write(&outside, "{\"role\":\"assistant\",\"text\":\"secret\"}\n").expect("write");
+        let link = root.join("link.jsonl");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        assert!(
+            transcript_entries_in(&session(Some(&link.display().to_string())), home.path())
+                .is_empty(),
+            "a symlink escape must be rejected"
+        );
+    }
+
+    #[test]
+    fn a_non_jsonl_transcript_is_rejected() {
+        let home = tempfile::tempdir().expect("home");
+        let root = home.path().join(".claude/projects");
+        std::fs::create_dir_all(&root).expect("root");
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "{\"role\":\"user\",\"text\":\"x\"}\n").expect("write");
+        assert!(
+            transcript_entries_in(&session(Some(&path.display().to_string())), home.path())
+                .is_empty()
         );
     }
 }

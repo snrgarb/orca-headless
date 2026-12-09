@@ -322,6 +322,8 @@ struct NewTerminalRows {
     pane_key: String,
     agent_session: Option<AgentSessionRow>,
     injected_env: BTreeMap<String, String>,
+    /// The command to type into the new shell, with per-launch hook flags added.
+    command: Option<String>,
 }
 
 async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
@@ -342,8 +344,8 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
             return Err(error);
         }
     };
-    let warning = match request.command {
-        Some(command) => write_initial_command(&daemon, &created.pty_id, &command).await,
+    let warning = match rows.command.as_deref() {
+        Some(command) => write_initial_command(&daemon, &created.pty_id, command).await,
         None => None,
     };
     Ok(created_response(
@@ -393,10 +395,36 @@ fn insert_terminal_row(
             pane_key,
             agent_session: None,
             injected_env: BTreeMap::new(),
+            command: request.command.clone(),
         });
     };
     let session_id = new_id(ids::agent_session_id())?;
     let token = new_id(ids::hook_token())?;
+    let launch_context = crate::agent_launch::LaunchContext {
+        data_dir: &context.data_dir,
+        session_id: &session_id,
+        token: &token,
+        pane_key: &pane_key,
+        terminal_handle: &handle,
+        worktree_id: &worktree.id,
+        port: context.hooks.port(),
+        model: None,
+        effort: None,
+    };
+    // The same per-launch hook wiring an `agent.launch` gets: claude a
+    // `--settings` file, opencode the plugin content config. A real claude
+    // typed into a terminal otherwise never reports, and `wait --for tui-idle`
+    // would run to its timeout.
+    let pane = crate::agent_launch::prepare_pane(kind, &launch_context).map_err(|error| {
+        RpcError::new(
+            codes::INTERNAL_ERROR,
+            format!("could not prepare the {} hooks: {error}", kind.id()),
+        )
+    })?;
+    let command = request
+        .command
+        .as_deref()
+        .map(|command| crate::agent_launch::inject_flags(command, &pane.argv_extra));
     let session = agents::insert(
         connection,
         &NewAgentSession {
@@ -413,22 +441,13 @@ fn insert_terminal_row(
     )
     .map_err(selectors::store_error)?;
     context.hooks.register(&token, &session.id, &pane_key);
-    let injected_env = crate::agent_launch::pane_hook_env(&crate::agent_launch::PaneEnv {
-        kind,
-        data_dir: &context.data_dir,
-        session_id: &session.id,
-        token: &token,
-        pane_key: &pane_key,
-        terminal_handle: &handle,
-        worktree_id: &worktree.id,
-        port: context.hooks.port(),
-    });
     Ok(NewTerminalRows {
         worktree,
         handle,
         pane_key,
         agent_session: Some(session),
-        injected_env,
+        injected_env: pane.env,
+        command,
     })
 }
 
@@ -1222,13 +1241,18 @@ async fn send(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         return Ok(refused(&row.handle, "the terminal has exited"));
     };
     match daemon.write(pty_id, &payload).await {
-        Ok(()) => Ok(json!({
-            "send": {
-                "accepted": true,
-                "handle": row.handle,
-                "bytesWritten": bytes_written,
-            }
-        })),
+        Ok(()) => {
+            // A stale `idle` must not satisfy a `tui-idle` wait that starts right
+            // after this input: the agent has not reacted yet.
+            mark_agent_working(&context, &row.handle);
+            Ok(json!({
+                "send": {
+                    "accepted": true,
+                    "handle": row.handle,
+                    "bytesWritten": bytes_written,
+                }
+            }))
+        }
         Err(error) if pty_is_missing(&error) || is_pty_exited(&error) => {
             Ok(refused(&row.handle, "the terminal has exited"))
         }
@@ -1250,6 +1274,31 @@ fn refused(handle: &str, reason: &str) -> Value {
             "refusedReason": reason,
         }
     })
+}
+
+/// Mark the agent hosted by a terminal as working after new input, so an idle
+/// status observed before the input cannot satisfy the next `tui-idle` wait.
+fn mark_agent_working(context: &HandlerContext, handle: &str) {
+    let Ok(store) = open_store(context) else {
+        return;
+    };
+    let connection = store.connection();
+    let Ok(Some(session)) = agents::find_by_terminal(connection, handle) else {
+        return;
+    };
+    let _ = agents::set_status(connection, &session.id, "working", now());
+}
+
+/// Drop a closed terminal's hook token. The listener is shared, so this is the
+/// part of "close the listener for a session" that applies to this runtime.
+fn release_agent_token(context: &HandlerContext, handle: &str) {
+    let Ok(store) = open_store(context) else {
+        return;
+    };
+    let connection = store.connection();
+    if let Ok(Some(session)) = agents::find_by_terminal(connection, handle) {
+        context.hooks.unregister(&session.launch_token);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,54 +1424,77 @@ async fn wait_for_exit(
     }
 }
 
+/// How long an agent session gets to report its first hook before `tui-idle`
+/// stops waiting for hooks and uses output quiescence instead.
+const AGENT_HOOK_GRACE: Duration = Duration::from_secs(5);
+
 /// Wait until a terminal is idle.
 ///
 /// An agent terminal is idle when its hook-driven session status says so: a
 /// session that has started and is `idle`, `waiting` for a person, `done` or
-/// `exited` is not working. Everything else falls back to output quiescence:
-/// after at least some output, no new bytes for the configured window.
+/// `exited` is not working. An agent that has reported no hook at all (codex
+/// has no per-launch hooks; a real claude only reports once its settings load)
+/// falls back to output quiescence after [`AGENT_HOOK_GRACE`], so `tui-idle`
+/// never hangs to its full timeout because wiring is missing. A non-agent
+/// terminal always uses quiescence: after at least some output, no new bytes
+/// for the configured window.
 async fn wait_for_idle(
     context: &HandlerContext,
     row: &TerminalRow,
     timeout: Duration,
     quiescence: Duration,
 ) -> Result<WaitOutcome, RpcError> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout;
     let session = {
         let store = open_store(context)?;
         orca_store::agents::find_by_terminal(store.connection(), &row.handle)
             .map_err(selectors::store_error)?
     };
-    if let Some(session) = session {
-        loop {
-            let status = {
-                let store = open_store(context)?;
-                orca_store::agents::find(store.connection(), &session.id)
-                    .map_err(selectors::store_error)?
-                    .map(|row| row.status)
-            };
-            if let Some("idle" | "waiting" | "done" | "exited") = status.as_deref() {
-                return Ok(WaitOutcome::Idle);
-            }
-            if deadline <= tokio::time::Instant::now() {
-                return Ok(WaitOutcome::TimedOut);
-            }
-            tokio::time::sleep(IDLE_POLL).await;
-        }
-    }
-
-    let daemon = match connect(context).await {
-        Ok(daemon) => daemon,
-        Err(_) => return Ok(WaitOutcome::TimedOut),
-    };
-    let Some(pty_id) = row.pty_id.as_deref() else {
-        return Ok(WaitOutcome::Idle);
-    };
+    let mut daemon = None;
     let mut last_cursor = 0u64;
     let mut last_change = tokio::time::Instant::now();
     let mut saw_output = false;
     loop {
-        match daemon.snapshot(pty_id).await {
+        if let Some(session) = &session {
+            let (status, has_events) = {
+                let store = open_store(context)?;
+                let connection = store.connection();
+                let status = orca_store::agents::find(connection, &session.id)
+                    .map_err(selectors::store_error)?
+                    .map(|row| row.status);
+                let has_events = orca_store::agents::has_events(connection, &session.id)
+                    .map_err(selectors::store_error)?;
+                (status, has_events)
+            };
+            if let Some("idle" | "waiting" | "done" | "exited") = status.as_deref() {
+                return Ok(WaitOutcome::Idle);
+            }
+            // Hooks that have arrived drive the status; do not guess from
+            // output once the agent is really reporting.
+            if has_events || started.elapsed() < AGENT_HOOK_GRACE {
+                if deadline <= tokio::time::Instant::now() {
+                    return Ok(WaitOutcome::TimedOut);
+                }
+                tokio::time::sleep(IDLE_POLL).await;
+                continue;
+            }
+        }
+
+        // Quiescence fallback. A missing PTY row means nothing can still print.
+        let Some(pty_id) = row.pty_id.as_deref() else {
+            return Ok(WaitOutcome::Idle);
+        };
+        if daemon.is_none() {
+            daemon = Some(match connect(context).await {
+                Ok(daemon) => daemon,
+                Err(_) => return Ok(WaitOutcome::TimedOut),
+            });
+        }
+        let Some(client) = daemon.as_ref() else {
+            return Ok(WaitOutcome::TimedOut);
+        };
+        match client.snapshot(pty_id).await {
             Ok(snapshot) if snapshot.exited => return Ok(WaitOutcome::Idle),
             Ok(snapshot) => {
                 if snapshot.cursor > last_cursor {
@@ -1485,6 +1557,7 @@ async fn close(context: HandlerContext, params: Option<Value>) -> Result<Value, 
     let killed = close_pty(&daemon, &row).await?;
     {
         let store = open_store(&context)?;
+        release_agent_token(&context, &row.handle);
         terminals::delete(store.connection(), &row.handle).map_err(selectors::store_error)?;
     }
     Ok(json!({
@@ -1512,9 +1585,13 @@ async fn stop(context: HandlerContext, params: Option<Value>) -> Result<Value, R
             continue;
         };
         match daemon.snapshot(pty_id).await {
-            Ok(snapshot) if snapshot.exited => continue,
+            Ok(snapshot) if snapshot.exited => {
+                release_agent_token(&context, &row.handle);
+                continue;
+            }
             Ok(_) => {}
             Err(error) if pty_is_missing(&error) => {
+                release_agent_token(&context, &row.handle);
                 forget_row(&context, &row.handle)?;
                 continue;
             }
@@ -1529,6 +1606,7 @@ async fn stop(context: HandlerContext, params: Option<Value>) -> Result<Value, R
         let store = open_store(&context)?;
         terminals::set_exit(store.connection(), &row.handle, "exited", None, None, now())
             .map_err(selectors::store_error)?;
+        release_agent_token(&context, &row.handle);
     }
     Ok(json!({ "stopped": stopped }))
 }
@@ -1550,6 +1628,7 @@ async fn close_all(context: HandlerContext, params: Option<Value>) -> Result<Val
             stopped += 1;
         }
         let store = open_store(&context)?;
+        release_agent_token(&context, &row.handle);
         terminals::delete(store.connection(), &row.handle).map_err(selectors::store_error)?;
         closed += 1;
     }
@@ -1586,6 +1665,7 @@ pub(crate) async fn forget_worktree(context: &HandlerContext, worktree_id: &str)
     }
     if let Ok(store) = open_store(context) {
         for row in &rows {
+            release_agent_token(context, &row.handle);
             if let Err(error) = terminals::delete(store.connection(), &row.handle) {
                 tracing::warn!(handle = %row.handle, ?error, "could not forget a terminal");
             }

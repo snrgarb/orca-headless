@@ -23,6 +23,17 @@ use serde_json::{json, Value};
 // ---------------------------------------------------------------------------
 
 fn spawn_runtime(harness: &mut Harness, path_with_fakes: &Path) -> Result<()> {
+    spawn_runtime_with_home(harness, path_with_fakes, None)
+}
+
+/// Like [`spawn_runtime`], but the runtime (and every PTY it starts) sees
+/// `home` as `HOME` instead of the harness data dir. Used to prove an agent
+/// launched by the runtime still resolves its own config under its real HOME.
+fn spawn_runtime_with_home(
+    harness: &mut Harness,
+    path_with_fakes: &Path,
+    home: Option<&Path>,
+) -> Result<()> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_orca-rs"));
     command.arg("serve");
     let ptyd = Path::new(env!("CARGO_BIN_EXE_orca-rs")).with_file_name("orca-ptyd");
@@ -32,6 +43,9 @@ fn spawn_runtime(harness: &mut Harness, path_with_fakes: &Path) -> Result<()> {
     )];
     if ptyd.is_file() {
         env.push(("ORCA_PTYD_BIN".to_string(), ptyd.display().to_string()));
+    }
+    if let Some(home) = home {
+        env.push(("HOME".to_string(), home.display().to_string()));
     }
     harness.spawn_runtime_with_env(&mut command, &env)?;
     Ok(())
@@ -96,8 +110,33 @@ name="${ORCA_AGENT_HOOK_AGENT:-fake}"
 banner="FAKE-AGENT $name ready"
 echo "$banner"
 
+# Report the config/credential path this agent resolved from its own HOME, so a
+# test can prove the launch did not move the agent's config root.
+probe_config() {
+  case "$name" in
+    claude) path="$HOME/.claude/.credentials.json" ;;
+    codex) path="$HOME/.codex/auth.json" ;;
+    opencode) path="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/state.json" ;;
+    *) return 0 ;;
+  esac
+  if [ -f "$path" ]; then
+    echo "FAKE-CONFIG $name path=$path contents=$(cat "$path")"
+  else
+    echo "FAKE-CONFIG $name path=$path missing"
+  fi
+}
+probe_config
+
+# `--silent-hooks` makes the fake behave like an agent the runtime has no hook
+# wiring for (codex): it prints, then goes quiet without reporting anything.
+silent=""
+for arg in "$@"; do
+  if [ "$arg" = "--silent-hooks" ]; then silent=1; fi
+done
+
 post_hook() {
   payload="$1"
+  [ -z "${silent:-}" ] || return 0
   [ -n "${ORCA_AGENT_HOOK_PORT:-}" ] || return 0
   curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/${name}" \
     --connect-timeout 0.5 --max-time 2 \
@@ -722,6 +761,38 @@ fn tc_tui_wait_idle_uses_agent_hooks_and_output_quiescence() -> Result<()> {
     assert_eq!(waited["wait"]["satisfied"], true, "{waited}");
     assert_eq!(waited["wait"]["status"], "idle");
 
+    // An agent the runtime has no hook wiring for (codex) falls back to output
+    // quiescence instead of hanging to the timeout.
+    let silent = orca(
+        &harness,
+        &[
+            "terminal",
+            "create",
+            "--worktree",
+            &worktree_arg(&fixture),
+            "--command",
+            "codex --silent-hooks",
+            "--json",
+        ],
+    )?;
+    let silent_handle = string_at(&silent, "/terminal/handle")?.to_owned();
+    let waited = orca(
+        &harness,
+        &[
+            "terminal",
+            "wait",
+            "--terminal",
+            &silent_handle,
+            "--for",
+            "tui-idle",
+            "--timeout-ms",
+            "20000",
+            "--json",
+        ],
+    )?;
+    assert_eq!(waited["wait"]["satisfied"], true, "{waited}");
+    assert_eq!(waited["wait"]["status"], "idle");
+
     orca(
         &harness,
         &[
@@ -1004,5 +1075,105 @@ fn launches_write_nothing_under_global_agent_config() -> Result<()> {
             path.display()
         );
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A launch adds hooks without moving any agent config/credential root
+// ---------------------------------------------------------------------------
+
+/// Every file (and directory) under `root`, with its bytes, for before/after
+/// comparison. Directories are recorded with an empty value.
+fn snapshot_tree(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root)?.to_path_buf();
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                out.insert(relative, Vec::new());
+                walk(root, &path, out)?;
+            } else {
+                out.insert(relative, std::fs::read(&path)?);
+            }
+        }
+        Ok(())
+    }
+    let mut out = std::collections::BTreeMap::new();
+    if root.exists() {
+        walk(root, root, &mut out)?;
+    }
+    Ok(out)
+}
+
+#[test]
+fn launches_keep_the_populated_agent_config_and_credentials() -> Result<()> {
+    let mut harness = Harness::new()?;
+    if !harness.cli_available() {
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
+        return Ok(());
+    }
+    let _guard = PtydGuard::new(harness.data_dir());
+    let fakes = install_fake_agents(harness.data_dir())?;
+
+    // A HOME that already looks like a configured machine. Each file must be
+    // found by the launched agent, and must come back byte-identical.
+    let home = harness.data_dir().join("probe-home");
+    let populated = [
+        (
+            ".claude/.credentials.json",
+            "{\"claudeAiOauth\":{\"refreshToken\":\"claude-secret\"}}\n",
+        ),
+        (
+            ".codex/auth.json",
+            "{\"OPENAI_API_KEY\":\"codex-secret\"}\n",
+        ),
+        (
+            ".local/share/opencode/state.json",
+            "{\"account\":\"opencode-secret\"}\n",
+        ),
+    ];
+    for (relative, contents) in populated {
+        let path = home.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent"))?;
+        std::fs::write(&path, contents)?;
+    }
+    let before = snapshot_tree(&home)?;
+
+    spawn_runtime_with_home(&mut harness, &fakes, Some(&home))?;
+    let fixture = fixture(&harness)?;
+
+    for agent in ["claude", "codex", "opencode"] {
+        let launched = launch_agent(&harness, &fixture, agent)?;
+        let session_id = string_at(&launched, "/agentSessionId")?.to_owned();
+        let handle = string_at(&launched, "/outcome/handle")?.to_owned();
+        wait_for_state(&harness, &session_id, "working", Duration::from_secs(15))?;
+        let read = orca(
+            &harness,
+            &["terminal", "read", "--terminal", &handle, "--json"],
+        )?;
+        let output = read["output"].as_str().context("terminal output")?;
+        let expected = match agent {
+            "claude" => home.join(".claude/.credentials.json"),
+            "codex" => home.join(".codex/auth.json"),
+            _ => home.join(".local/share/opencode/state.json"),
+        };
+        let marker = format!("FAKE-CONFIG {agent} path={} contents=", expected.display());
+        assert!(
+            output.contains(&marker),
+            "{agent} did not resolve its config under HOME: {output}"
+        );
+    }
+
+    let after = snapshot_tree(&home)?;
+    assert_eq!(
+        before, after,
+        "a launch changed the agent config/credential tree under HOME"
+    );
     Ok(())
 }

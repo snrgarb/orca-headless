@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use orca_store::agents::{self, AgentEventRow};
@@ -20,6 +21,7 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::time;
 
@@ -27,6 +29,12 @@ use crate::time;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Largest hook body this listener will read.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// How long one connection may stay silent before it is dropped. A hook POST is
+/// tiny and immediate; a slow client must not hold a task and a descriptor.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most hook connections served at once. Hook scripts are local and short
+/// lived, so this is only a guard against a local slowloris.
+const MAX_CONNECTIONS: usize = 64;
 /// Version string handed to hook scripts, mirroring stock Orca's shape.
 pub const HOOK_VERSION: &str = "1.0.0";
 
@@ -43,6 +51,7 @@ pub struct AgentHooks {
     port: u16,
     data_dir: PathBuf,
     bindings: Arc<Mutex<HashMap<String, Binding>>>,
+    connections: Arc<Semaphore>,
 }
 
 impl AgentHooks {
@@ -60,14 +69,27 @@ impl AgentHooks {
             port,
             data_dir,
             bindings: Arc::new(Mutex::new(HashMap::new())),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         });
         let serving = hooks.clone();
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
                         let hooks = serving.clone();
+                        let Ok(permit) = hooks.connections.clone().try_acquire_owned() else {
+                            tokio::spawn(async move {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\n\
+                                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            });
+                            continue;
+                        };
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(error) = hooks.handle_connection(stream).await {
                                 tracing::debug!(?error, "agent hook request ended with an error");
                             }
@@ -89,6 +111,7 @@ impl AgentHooks {
             port: 0,
             data_dir: PathBuf::new(),
             bindings: Arc::new(Mutex::new(HashMap::new())),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         })
     }
 
@@ -140,9 +163,12 @@ impl AgentHooks {
     }
 
     async fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
-        let request = match read_request(&mut stream).await? {
-            Some(request) => request,
-            None => return Ok(()),
+        let request = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
+            Ok(request) => match request? {
+                Some(request) => request,
+                None => return Ok(()),
+            },
+            Err(_) => return Ok(()),
         };
         let response = self.dispatch(&request).await;
         let (status, body) = match response {
@@ -229,6 +255,7 @@ impl AgentHooks {
                 let _ = agents::set_last_assistant_message(connection, &row.id, Some(text), now);
             }
         }
+        let session_ended = event == "sessionend";
         let event_row = AgentEventRow {
             event,
             role: message.as_ref().map(|(role, _)| role.clone()),
@@ -237,6 +264,10 @@ impl AgentHooks {
             created_at: now,
         };
         let _ = agents::append_event(connection, &row.id, &event_row);
+        if session_ended {
+            // The session is over; its token must not keep a way to report.
+            self.unregister(&row.launch_token);
+        }
     }
 }
 
@@ -402,14 +433,19 @@ fn percent_decode(value: &str) -> String {
                 out.push(b' ');
                 index += 1;
             }
-            b'%' if index + 2 < bytes.len() => {
-                let hex = &value[index + 1..index + 3];
-                match u8::from_str_radix(hex, 16) {
-                    Ok(byte) => {
+            b'%' => {
+                // Decode on bytes: a `%` followed by a multibyte character must
+                // not slice a `str` at a non-boundary.
+                let hex = bytes.get(index + 1..index + 3);
+                match hex.and_then(|pair| {
+                    let text = std::str::from_utf8(pair).ok()?;
+                    u8::from_str_radix(text, 16).ok()
+                }) {
+                    Some(byte) => {
                         out.push(byte);
                         index += 3;
                     }
-                    Err(_) => {
+                    None => {
                         out.push(bytes[index]);
                         index += 1;
                     }
@@ -572,6 +608,16 @@ mod tests {
                 ("payload".to_owned(), "{\"a\":1}".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn form_decoding_does_not_panic_on_a_multibyte_after_percent() {
+        // The old code sliced `&value[i + 1..i + 3]` on a `str`; the euro sign is
+        // three bytes, so that slice was not a char boundary.
+        assert_eq!(percent_decode("%€"), "%€");
+        assert_eq!(percent_decode("a%€b=1"), "a%€b=1");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%4"), "%4");
     }
 
     #[test]
