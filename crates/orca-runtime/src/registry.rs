@@ -79,6 +79,8 @@ pub struct HandlerContext {
     pub workspaces_dir: std::path::PathBuf,
     /// The loopback listener agent hooks report to.
     pub hooks: std::sync::Arc<crate::agent_hooks::AgentHooks>,
+    /// Launch the PTY daemon in its own systemd scope (packaged unit only).
+    pub ptyd_systemd_scope: bool,
 }
 
 /// Method name → handler.
@@ -184,6 +186,7 @@ mod tests {
             data_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data"),
             workspaces_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data/workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            ptyd_systemd_scope: false,
         }
     }
 

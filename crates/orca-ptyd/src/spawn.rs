@@ -54,30 +54,7 @@ pub fn spawn_daemon(data_dir: &Path, options: &SpawnOptions) -> Result<u32> {
         scrollback.to_string(),
     ];
 
-    let mut command = if options.systemd_scope {
-        let mut command = Command::new("systemd-run");
-        command.args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--",
-            &binary.display().to_string(),
-        ]);
-        command.args(&daemon_args);
-        command
-    } else {
-        let mut command = Command::new(&binary);
-        command.args(&daemon_args);
-        // Detach from the runtime's session and process group.
-        unsafe {
-            command.pre_exec(|| {
-                let _ = nix::unistd::setsid();
-                Ok(())
-            });
-        }
-        command
-    };
+    let mut command = launch_command(&binary, &daemon_args, options.systemd_scope);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
@@ -100,6 +77,36 @@ pub fn spawn_daemon(data_dir: &Path, options: &SpawnOptions) -> Result<u32> {
         tracing::warn!(%error, "could not start the orca-ptyd reaper thread");
     }
     Ok(pid)
+}
+
+/// Build the command that launches the daemon.
+///
+/// Split out from [`spawn_daemon`] so the `systemd-run` path can be asserted
+/// without starting a process (the test suite must never create a real scope).
+fn launch_command(binary: &Path, daemon_args: &[String], systemd_scope: bool) -> Command {
+    if systemd_scope {
+        let mut command = Command::new("systemd-run");
+        command.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--",
+            &binary.display().to_string(),
+        ]);
+        command.args(daemon_args);
+        return command;
+    }
+    let mut command = Command::new(binary);
+    command.args(daemon_args);
+    // Detach from the runtime's session and process group.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = nix::unistd::setsid();
+            Ok(())
+        });
+    }
+    command
 }
 
 /// `ORCA_*` variables the daemon itself reads. It gets its data directory and
@@ -156,12 +163,46 @@ pub fn daemon_binary() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_orca_environment;
-    use std::ffi::OsString;
+    use super::{launch_command, strip_orca_environment};
+    use std::ffi::{OsStr, OsString};
+    use std::path::Path;
     use std::process::Command;
 
     fn os(text: &str) -> OsString {
         OsString::from(text)
+    }
+
+    #[test]
+    fn the_default_launch_is_the_daemon_binary() {
+        let args = vec!["--data-dir".to_string(), "/tmp/d".to_string()];
+        let command = launch_command(Path::new("/opt/orca-rs/bin/orca-ptyd"), &args, false);
+        assert_eq!(
+            command.get_program(),
+            OsStr::new("/opt/orca-rs/bin/orca-ptyd")
+        );
+        let argv: Vec<_> = command.get_args().map(OsStr::to_owned).collect();
+        assert_eq!(argv, [OsStr::new("--data-dir"), OsStr::new("/tmp/d")]);
+    }
+
+    #[test]
+    fn the_scope_launch_goes_through_systemd_run() {
+        let args = vec!["--data-dir".to_string(), "/tmp/d".to_string()];
+        let command = launch_command(Path::new("/opt/bin/orca-ptyd"), &args, true);
+        assert_eq!(command.get_program(), OsStr::new("systemd-run"));
+        let argv: Vec<_> = command.get_args().map(OsStr::to_owned).collect();
+        assert_eq!(
+            argv,
+            [
+                OsStr::new("--user"),
+                OsStr::new("--scope"),
+                OsStr::new("--quiet"),
+                OsStr::new("--collect"),
+                OsStr::new("--"),
+                OsStr::new("/opt/bin/orca-ptyd"),
+                OsStr::new("--data-dir"),
+                OsStr::new("/tmp/d"),
+            ]
+        );
     }
 
     #[test]

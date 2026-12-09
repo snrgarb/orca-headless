@@ -350,6 +350,7 @@ mod tests {
             capabilities: info.capabilities.clone(),
             workspaces_dir: data_dir.join("workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            ptyd_systemd_scope: false,
             data_dir,
         })
     }

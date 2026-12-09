@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use orca_proto::{codes, RpcError};
-use orca_ptyd::client::{Client, RpcError as PtyRpcError};
+use orca_ptyd::client::{Client, ConnectOptions, RpcError as PtyRpcError};
 use orca_ptyd::protocol::{EventFrame, ExitStatus};
 use orca_ptyd::{codec, CreateParams};
 use orca_store::agents::{self, AgentSessionRow, NewAgentSession};
@@ -83,8 +83,15 @@ async fn connect(context: &HandlerContext) -> Result<Client, RpcError> {
 ///
 /// Only `terminal.create` may do this: a daemon's environment is fixed at its
 /// first spawn, so a read-only request must never decide what it inherits.
+///
+/// The packaged unit sets `server.ptyd_systemd_scope`, which launches the daemon
+/// in its own transient systemd scope; the default is a plain detached child.
 async fn connect_or_spawn(context: &HandlerContext) -> Result<Client, RpcError> {
-    Client::connect_or_spawn(&context.data_dir)
+    let options = ConnectOptions {
+        systemd_scope: context.ptyd_systemd_scope,
+        ..ConnectOptions::default()
+    };
+    Client::connect_or_spawn_with(&context.data_dir, options)
         .await
         .map_err(|error| pty_unavailable(&error))
 }
@@ -2090,6 +2097,7 @@ mod tests {
             data_dir: std::path::PathBuf::from("/tmp/orca-rs-env-test"),
             workspaces_dir: std::path::PathBuf::from("/tmp/orca-rs-env-test/workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            ptyd_systemd_scope: false,
         };
         let worktree = WorktreeRow {
             id: "w1".into(),
@@ -2203,6 +2211,7 @@ mod tests {
             data_dir: data_dir.to_path_buf(),
             workspaces_dir: data_dir.join("workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            ptyd_systemd_scope: false,
         }
     }
 

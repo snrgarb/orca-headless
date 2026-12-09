@@ -42,6 +42,7 @@ fn registry() -> Registry {
         capabilities: Vec::new(),
         workspaces_dir: data_dir.join("workspaces"),
         hooks: crate::agent_hooks::AgentHooks::detached(),
+        ptyd_systemd_scope: false,
         data_dir,
     })
 }
@@ -73,6 +74,7 @@ fn shared_with_data_and_reauth(
             workspaces_dir: data_dir.join("workspaces"),
             data_dir,
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            ptyd_systemd_scope: false,
         }),
         server: ServerConfig {
             keepalive_interval: Duration::from_secs(3600),
@@ -243,6 +245,7 @@ fn slow_registry(
         workspaces_dir: data_dir.join("workspaces"),
         data_dir,
         hooks: crate::agent_hooks::AgentHooks::detached(),
+        ptyd_systemd_scope: false,
     });
     let started = Arc::new(tokio::sync::Notify::new());
     let started_in_handler = Arc::clone(&started);
