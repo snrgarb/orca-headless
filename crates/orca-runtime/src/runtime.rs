@@ -75,6 +75,7 @@ pub async fn serve(config: Config) -> Result<()> {
         endpoint: socket_path.to_string_lossy().into_owned(),
     }];
 
+    let orchestration = std::sync::Arc::new(crate::orchestration::Hub::new());
     let registry = Registry::with_builtin(&HandlerContext {
         runtime_id: info.runtime_id.clone(),
         machine_name: info.machine_name.clone(),
@@ -83,7 +84,11 @@ pub async fn serve(config: Config) -> Result<()> {
         data_dir: data_dir.clone(),
         workspaces_dir: config.workspaces_dir.clone(),
         hooks: hooks.clone(),
+        orchestration: orchestration.clone(),
     });
+    // The monitor only signals from the store; it never owns a worker's
+    // terminal, and it is aborted with the runtime process.
+    crate::orchestration::monitor::spawn(data_dir.clone(), orchestration.clone());
 
     let websocket = match &config.websocket {
         Some(section) => Some(

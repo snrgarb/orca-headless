@@ -33,6 +33,51 @@ pub struct CallContext {
     pub transport: Transport,
     /// `Some(device_id)` once a WebSocket session completed `e2ee_auth`.
     pub device_id: Option<String>,
+    /// The orchestration contract fields carried beside the RPC envelope.
+    pub orchestration: Option<OrchestrationEnvelope>,
+}
+
+/// The extra top-level fields every orchestration call may carry (matrix §1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrchestrationEnvelope {
+    pub contract_version: Option<i64>,
+    pub request_id: Option<String>,
+    pub invocation_id: Option<String>,
+    pub replay_only: bool,
+}
+
+impl OrchestrationEnvelope {
+    /// Read the contract fields out of a request's flattened extra map.
+    pub fn from_extra(extra: &serde_json::Map<String, Value>) -> Option<Self> {
+        let has_any = extra.contains_key("orchestrationContractVersion")
+            || extra.contains_key("orchestrationRequestId")
+            || extra.contains_key("compatibilityInvocationId");
+        if !has_any {
+            return None;
+        }
+        Some(Self {
+            contract_version: extra
+                .get("orchestrationContractVersion")
+                .and_then(Value::as_i64),
+            request_id: extra
+                .get("orchestrationRequestId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            invocation_id: extra
+                .get("compatibilityInvocationId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            replay_only: extra
+                .get("orchestrationReplayOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
 }
 
 impl CallContext {
@@ -41,6 +86,7 @@ impl CallContext {
         Self {
             transport: Transport::UnixSocket,
             device_id: None,
+            orchestration: None,
         }
     }
 
@@ -49,11 +95,22 @@ impl CallContext {
         Self {
             transport: Transport::WebSocket,
             device_id: Some(device_id.into()),
+            orchestration: None,
         }
+    }
+
+    /// Attach the orchestration contract fields carried by this request.
+    pub fn with_orchestration(mut self, envelope: Option<OrchestrationEnvelope>) -> Self {
+        self.orchestration = envelope;
+        self
     }
 
     pub fn is_local(&self) -> bool {
         self.transport == Transport::UnixSocket
+    }
+
+    pub fn orchestration(&self) -> Option<&OrchestrationEnvelope> {
+        self.orchestration.as_ref()
     }
 }
 
@@ -79,6 +136,8 @@ pub struct HandlerContext {
     pub workspaces_dir: std::path::PathBuf,
     /// The loopback listener agent hooks report to.
     pub hooks: std::sync::Arc<crate::agent_hooks::AgentHooks>,
+    /// Signalling for `check --wait` and coordinator wake-ups.
+    pub orchestration: std::sync::Arc<crate::orchestration::Hub>,
 }
 
 /// Method name → handler.
@@ -106,6 +165,7 @@ impl Registry {
         handlers::terminal::register(&mut registry, context);
         handlers::pairing::register(&mut registry, context);
         handlers::agent::register(&mut registry, context);
+        crate::orchestration::register(&mut registry, context);
         registry
     }
 
@@ -184,6 +244,7 @@ mod tests {
             data_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data"),
             workspaces_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data/workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
         }
     }
 

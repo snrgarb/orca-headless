@@ -15,6 +15,7 @@ use rusqlite::Connection;
 pub use rusqlite;
 
 pub mod agents;
+pub mod orchestration;
 pub mod repos;
 pub mod terminals;
 pub mod worktrees;
@@ -135,6 +136,126 @@ pub const MIGRATIONS: &[Migration] = &[
 
               CREATE INDEX agent_events_session ON agent_events(session_id, id);",
     },
+    Migration {
+        version: 5,
+        name: "0005_orchestration",
+        sql: "CREATE TABLE orchestration_runs (
+                  id            TEXT PRIMARY KEY,
+                  objective     TEXT NOT NULL,
+                  status        TEXT NOT NULL,
+                  bound_handle  TEXT,
+                  current       INTEGER NOT NULL DEFAULT 0,
+                  created_at    INTEGER NOT NULL,
+                  updated_at    INTEGER NOT NULL
+              ) STRICT;
+
+              CREATE TABLE orchestration_tasks (
+                  id                TEXT PRIMARY KEY,
+                  run_id            TEXT NOT NULL
+                                    REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+                  spec              TEXT NOT NULL,
+                  display_name      TEXT,
+                  task_title        TEXT,
+                  status            TEXT NOT NULL,
+                  deps              TEXT NOT NULL DEFAULT '[]',
+                  parent_id         TEXT,
+                  dispatch_id       TEXT,
+                  assignee_handle   TEXT,
+                  result            TEXT,
+                  created_by_handle TEXT,
+                  created_at        INTEGER NOT NULL,
+                  updated_at        INTEGER NOT NULL
+              ) STRICT;
+
+              CREATE INDEX orchestration_tasks_run ON orchestration_tasks(run_id);
+              CREATE INDEX orchestration_tasks_status ON orchestration_tasks(status);
+
+              CREATE TABLE orchestration_dispatches (
+                  id                TEXT PRIMARY KEY,
+                  run_id            TEXT NOT NULL
+                                    REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+                  task_id           TEXT NOT NULL
+                                    REFERENCES orchestration_tasks(id) ON DELETE CASCADE,
+                  status            TEXT NOT NULL,
+                  assignee_handle   TEXT,
+                  creator_handle    TEXT,
+                  worktree_id       TEXT,
+                  agent             TEXT,
+                  terminal_handle   TEXT,
+                  agent_session_id  TEXT,
+                  keep_open         INTEGER NOT NULL DEFAULT 0,
+                  outcome           TEXT,
+                  error             TEXT,
+                  created_at        INTEGER NOT NULL,
+                  updated_at        INTEGER NOT NULL
+              ) STRICT;
+
+              CREATE INDEX orchestration_dispatches_run ON orchestration_dispatches(run_id);
+              CREATE INDEX orchestration_dispatches_task ON orchestration_dispatches(task_id);
+              CREATE INDEX orchestration_dispatches_terminal
+                  ON orchestration_dispatches(terminal_handle);
+
+              CREATE TABLE orchestration_messages (
+                  id          TEXT PRIMARY KEY,
+                  run_id      TEXT,
+                  from_handle TEXT NOT NULL,
+                  to_handle   TEXT,
+                  kind        TEXT NOT NULL,
+                  subject     TEXT,
+                  body        TEXT,
+                  payload     TEXT,
+                  priority    TEXT NOT NULL DEFAULT 'normal',
+                  thread_id   TEXT,
+                  read        INTEGER NOT NULL DEFAULT 0,
+                  created_at  INTEGER NOT NULL
+              ) STRICT;
+
+              CREATE INDEX orchestration_messages_recipient
+                  ON orchestration_messages(to_handle, read, created_at);
+
+              CREATE TABLE orchestration_deliveries (
+                  id              TEXT PRIMARY KEY,
+                  message_id      TEXT NOT NULL
+                                  REFERENCES orchestration_messages(id) ON DELETE CASCADE,
+                  run_id          TEXT,
+                  terminal_handle TEXT,
+                  state           TEXT NOT NULL,
+                  created_at      INTEGER NOT NULL,
+                  acked_at        INTEGER
+              ) STRICT;
+
+              CREATE INDEX orchestration_deliveries_message
+                  ON orchestration_deliveries(message_id);
+
+              CREATE TABLE orchestration_gates (
+                  id          TEXT PRIMARY KEY,
+                  run_id      TEXT NOT NULL
+                              REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+                  task_id     TEXT NOT NULL,
+                  question    TEXT NOT NULL,
+                  options     TEXT,
+                  status      TEXT NOT NULL,
+                  resolution  TEXT,
+                  created_by  TEXT,
+                  resolved_by TEXT,
+                  created_at  INTEGER NOT NULL,
+                  resolved_at INTEGER
+              ) STRICT;
+
+              CREATE INDEX orchestration_gates_run ON orchestration_gates(run_id);
+              CREATE INDEX orchestration_gates_task ON orchestration_gates(task_id);
+
+              CREATE TABLE orchestration_requests (
+                  request_id  TEXT PRIMARY KEY,
+                  method      TEXT NOT NULL,
+                  state       TEXT NOT NULL,
+                  result      TEXT,
+                  error       TEXT,
+                  dispatch_id TEXT,
+                  created_at  INTEGER NOT NULL,
+                  updated_at  INTEGER NOT NULL
+              ) STRICT;",
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -213,13 +334,13 @@ mod tests {
     fn open_applies_the_initial_migration_once() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let store = Store::open_in(dir.path())?;
-        assert_eq!(store.schema_version()?, 4);
+        assert_eq!(store.schema_version()?, 5);
         assert!(store.path().is_file());
 
         // A second open is a no-op, not a re-run.
         drop(store);
         let reopened = Store::open_in(dir.path())?;
-        assert_eq!(reopened.schema_version()?, 4);
+        assert_eq!(reopened.schema_version()?, 5);
 
         for table in [
             "runtime_meta",
@@ -228,6 +349,13 @@ mod tests {
             "terminals",
             "agent_sessions",
             "agent_events",
+            "orchestration_runs",
+            "orchestration_tasks",
+            "orchestration_messages",
+            "orchestration_dispatches",
+            "orchestration_gates",
+            "orchestration_deliveries",
+            "orchestration_requests",
         ] {
             let name: String = reopened.connection().query_row(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -259,7 +387,7 @@ mod tests {
             .collect();
         for handle in handles {
             let version = handle.join().expect("thread joined").expect("open store");
-            assert_eq!(version.expect("schema version"), 4);
+            assert_eq!(version.expect("schema version"), 5);
         }
     }
 }

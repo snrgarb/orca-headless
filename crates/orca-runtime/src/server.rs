@@ -18,7 +18,7 @@ use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 use crate::auth::token_matches;
 use crate::frame::{self, ParsedFrame};
-use crate::registry::{HandlerFuture, Registry};
+use crate::registry::{CallContext, HandlerFuture, Registry};
 
 /// Everything a handler and every reply needs to know about this process.
 #[derive(Debug, Clone)]
@@ -154,7 +154,12 @@ async fn handle_line(shared: &Shared, line: &[u8], writer: &mut OwnedWriteHalf) 
                 Some(_) => {}
             }
 
-            let Some(handler) = shared.registry.call(&request.method, request.params) else {
+            let envelope = crate::registry::OrchestrationEnvelope::from_extra(&request.extra);
+            let caller = CallContext::local().with_orchestration(envelope);
+            let Some(handler) = shared
+                .registry
+                .call_from(&caller, &request.method, request.params)
+            else {
                 // The CLI treats `method_not_found` as "feature absent" (matrix
                 // §4.1), so an unimplemented family is a clean refusal, never a
                 // hang or a panic.
@@ -350,6 +355,7 @@ mod tests {
             capabilities: info.capabilities.clone(),
             workspaces_dir: data_dir.join("workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
             data_dir,
         })
     }

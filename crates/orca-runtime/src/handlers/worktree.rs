@@ -91,7 +91,10 @@ struct PreparedCreate {
     parent_id: Option<String>,
 }
 
-async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
+pub(crate) async fn create(
+    context: HandlerContext,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
     let params = params::object(params)?;
     let repo_selector = params::required_str(&params, "repo")?;
     let name = params::required_str(&params, "name")?;

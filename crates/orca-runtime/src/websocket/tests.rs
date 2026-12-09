@@ -42,6 +42,7 @@ fn registry() -> Registry {
         capabilities: Vec::new(),
         workspaces_dir: data_dir.join("workspaces"),
         hooks: crate::agent_hooks::AgentHooks::detached(),
+        orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
         data_dir,
     })
 }
@@ -73,6 +74,7 @@ fn shared_with_data_and_reauth(
             workspaces_dir: data_dir.join("workspaces"),
             data_dir,
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
         }),
         server: ServerConfig {
             keepalive_interval: Duration::from_secs(3600),
@@ -209,6 +211,16 @@ fn shared_with_registry(
     registry: Registry,
     reauth_interval: Duration,
 ) -> Arc<Shared> {
+    shared_with_registry_idle(auth, registry, DEFAULT_IDLE_TIMEOUT, reauth_interval)
+}
+
+/// The same, with an explicit idle timeout so a test can shorten it.
+fn shared_with_registry_idle(
+    auth: Arc<dyn DeviceAuth>,
+    registry: Registry,
+    idle_timeout: Duration,
+    reauth_interval: Duration,
+) -> Arc<Shared> {
     Arc::new(Shared {
         info: runtime_info(),
         registry,
@@ -220,7 +232,7 @@ fn shared_with_registry(
         auth,
         policy: SourcePolicy::default(),
         handshake_timeout: Duration::from_secs(5),
-        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        idle_timeout,
         write_timeout: WRITE_TIMEOUT,
         max_connections: DEFAULT_MAX_CONNECTIONS,
         reauth_interval,
@@ -243,6 +255,7 @@ fn slow_registry(
         workspaces_dir: data_dir.join("workspaces"),
         data_dir,
         hooks: crate::agent_hooks::AgentHooks::detached(),
+        orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
     });
     let started = Arc::new(tokio::sync::Notify::new());
     let started_in_handler = Arc::clone(&started);
@@ -1395,6 +1408,41 @@ async fn steady_requests_keep_an_idle_session_open() {
         assert_eq!(client.read_reply().await["ok"], true);
     }
     client.send_request("still-open").await;
+    assert_eq!(client.read_reply().await["ok"], true);
+    task.abort();
+}
+
+/// A handler that runs longer than the idle timeout is not a timed-out peer:
+/// the frame that started it is activity, and the reply must still arrive.
+/// `check --wait` is the real case; this is its transport-level regression.
+#[tokio::test]
+async fn a_slow_handler_does_not_trip_the_idle_timeout() {
+    let dir = tempfile::tempdir().expect("temp");
+    let (registry, _started) = slow_registry(dir.path(), Duration::from_millis(300));
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_registry_idle(
+        auth,
+        registry,
+        Duration::from_millis(100),
+        Duration::from_secs(3600),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // The handler sleeps three times the idle timeout. Before the fix the
+    // reply was still sealed, but the next loop turn closed the session.
+    let request = json!({"id": "slow", "method": "test.slow"});
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
+    let reply = client.read_reply().await;
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["result"]["slept"], true);
+
+    // The session must still be usable right after the slow handler.
+    client.send_request("after-slow").await;
     assert_eq!(client.read_reply().await["ok"], true);
     task.abort();
 }

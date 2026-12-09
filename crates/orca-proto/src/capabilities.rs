@@ -20,6 +20,16 @@ pub const CAPABILITIES: &[&str] = &[
     "agent.launch.v2",
     "agent.launch.local-presentation.v1",
     "agent.launch.replay-required.v1",
+    // Orchestration: the contract gate and the behaviours this runtime really
+    // implements. Federation, peer mail and client-agent asks are absent.
+    "orchestration.contract.v1",
+    "orchestration.ask-returns-at-once.v1",
+    "orchestration.worker-launch-preferences.v1",
+    "orchestration.replay-only-retry.v1",
+    "orchestration.worker-start-implicit-run.v1",
+    // Runs stay bound to the coordinator that created them and `run-use`
+    // switches between them, so the CLI can trust `runCurrent` per caller.
+    "orchestration.retained-run-bindings.v1",
 ];
 
 /// The capability list as the `status.get` result wants it.

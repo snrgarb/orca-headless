@@ -51,6 +51,36 @@ pub fn hook_token() -> Result<String> {
     random_hex(32)
 }
 
+/// An orchestration Run id.
+pub fn run_id() -> Result<String> {
+    Ok(format!("run_{}", random_hex(8)?))
+}
+
+/// An orchestration Task id.
+pub fn task_id() -> Result<String> {
+    Ok(format!("task_{}", random_hex(8)?))
+}
+
+/// A worker Dispatch id.
+pub fn dispatch_id() -> Result<String> {
+    Ok(format!("dispatch_{}", random_hex(8)?))
+}
+
+/// An orchestration message id.
+pub fn message_id() -> Result<String> {
+    Ok(format!("msg_{}", random_hex(8)?))
+}
+
+/// A decision-gate id.
+pub fn gate_id() -> Result<String> {
+    Ok(format!("gate_{}", random_hex(8)?))
+}
+
+/// A delivery id.
+pub fn delivery_id() -> Result<String> {
+    Ok(format!("delivery_{}", random_hex(8)?))
+}
+
 fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
     getrandom::fill(&mut buffer).context("gather entropy for the runtime identity")?;

@@ -384,6 +384,7 @@ mod tests {
             data_dir: dir.to_path_buf(),
             workspaces_dir: dir.join("workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
         }
     }
 

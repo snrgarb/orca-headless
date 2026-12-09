@@ -25,6 +25,9 @@ pub struct ValidRequest {
     pub method: String,
     pub params: Option<Value>,
     pub auth_token: Option<String>,
+    /// Top-level fields that are not part of the base envelope, such as
+    /// `orchestrationContractVersion` and `orchestrationRequestId`.
+    pub extra: serde_json::Map<String, Value>,
 }
 
 /// The outcome of parsing one line.
@@ -62,6 +65,15 @@ pub fn parse_frame(raw: &[u8]) -> ParsedFrame {
         return reject(&id, codes::BAD_REQUEST, MISSING_METHOD);
     };
 
+    let extra = match &value {
+        Value::Object(map) => map
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "id" | "method" | "params" | "authToken"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        _ => serde_json::Map::new(),
+    };
+
     ParsedFrame::Request(ValidRequest {
         id,
         method,
@@ -73,6 +85,7 @@ pub fn parse_frame(raw: &[u8]) -> ParsedFrame {
             .get("authToken")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        extra,
     })
 }
 

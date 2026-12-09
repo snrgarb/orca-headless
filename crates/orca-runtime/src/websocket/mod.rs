@@ -790,6 +790,11 @@ async fn request_loop(
             peer_ip,
         )
         .await?;
+        // A handler can legitimately run longer than `idle_timeout` (`check
+        // --wait` is exactly that). The frame that started it is activity, and
+        // the session is active again once the handler returns, so restart the
+        // idle clock instead of closing on the next loop turn.
+        last_activity = Instant::now();
     }
 }
 
@@ -852,7 +857,8 @@ async fn dispatch(
         ParsedFrame::Request(request) => {
             // `authToken` in the envelope is ignored here: the device is
             // authenticated by the E2EE session, not by the local token.
-            let context = CallContext::remote(&session.device_id);
+            let envelope = crate::registry::OrchestrationEnvelope::from_extra(&request.extra);
+            let context = CallContext::remote(&session.device_id).with_orchestration(envelope);
             let method = request.method;
             let Some(handler) = shared.registry.call_from(&context, &method, request.params) else {
                 let error = RpcError::new(
