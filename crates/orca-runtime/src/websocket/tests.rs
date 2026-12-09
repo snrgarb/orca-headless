@@ -857,10 +857,32 @@ async fn a_peer_that_never_reads_releases_its_permit() {
     task.abort();
 }
 
-/// A request at the wire cap must still dispatch after auth: the upgrade-time
+/// Seal one request and send it with the given payload kind. Text frames carry
+/// canonical base64 of the sealed frame; binary frames carry the raw frame.
+async fn send_sealed_request(client: &mut TestClient, request: &Value, kind: u8) {
+    let counter = client.outbound;
+    let frame = e2ee::seal_frame(
+        &client.keys.mobile_to_desktop,
+        &client.keys.session_id,
+        DIRECTION_MOBILE_TO_DESKTOP,
+        kind,
+        counter,
+        request.to_string().as_bytes(),
+    )
+    .expect("seal");
+    client.outbound += 1;
+    let message = if kind == KIND_TEXT {
+        Message::Text(STANDARD.encode(frame))
+    } else {
+        Message::Binary(frame)
+    };
+    client.socket.send(message).await.expect("send request");
+}
+
+/// Requests at the wire cap must still dispatch after auth: the upgrade-time
 /// limit is smaller than the old 4 MiB but still fits a maximum-size message.
 #[tokio::test]
-async fn a_full_size_sealed_request_still_fits_the_upgrade_cap() {
+async fn maximum_size_requests_still_fit_the_upgrade_cap() {
     let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
     let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
     let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
@@ -868,38 +890,28 @@ async fn a_full_size_sealed_request_still_fits_the_upgrade_cap() {
         .expect("handshake");
     assert_eq!(reply["type"], "e2ee_authenticated");
 
-    // `max_request_bytes` is 1 MiB. Sealing and base64 add ~82 bytes plus a
-    // third, so this payload lands just under the ~1.06 MiB upgrade-time cap.
+    // The stock CLI's text framing: sealing and base64 add ~82 bytes plus a
+    // third, so this request lands just under the ~1.06 MiB upgrade-time cap.
     let request = json!({
-        "id": "full-size",
+        "id": "full-size-text",
         "method": "status.get",
         "params": {"pad": "x".repeat(800_000)},
     });
     assert!(request.to_string().len() < 1024 * 1024);
-    let counter = client.outbound;
-    let frame = e2ee::seal_frame(
-        &client.keys.mobile_to_desktop,
-        &client.keys.session_id,
-        DIRECTION_MOBILE_TO_DESKTOP,
-        KIND_TEXT,
-        counter,
-        request.to_string().as_bytes(),
-    )
-    .expect("seal");
-    client.outbound += 1;
-    let wire = STANDARD.encode(frame);
-    assert!(
-        wire.len() <= PRE_AUTH_WIRE_MAX_BYTES,
-        "the fixture must fit under the upgrade cap: {} > {}",
-        wire.len(),
-        PRE_AUTH_WIRE_MAX_BYTES
-    );
-    client
-        .socket
-        .send(Message::Text(wire))
-        .await
-        .expect("send a maximum-size request");
-
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
     assert_eq!(client.read_reply().await["ok"], true);
+
+    // A full 1 MiB plaintext request as a binary frame: it avoids the base64
+    // expansion, so the request cap is fully usable under the smaller wire cap.
+    let request = json!({
+        "id": "full-size-binary",
+        "method": "status.get",
+        "params": {"pad": "y".repeat(1_047_000)},
+    });
+    assert!(request.to_string().len() <= 1024 * 1024);
+    assert!(request.to_string().len() + 82 <= PRE_AUTH_WIRE_MAX_BYTES);
+    send_sealed_request(&mut client, &request, KIND_BINARY).await;
+    assert_eq!(client.read_reply().await["ok"], true);
+
     task.abort();
 }
