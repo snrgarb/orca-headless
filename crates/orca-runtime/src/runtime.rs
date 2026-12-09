@@ -65,6 +65,8 @@ pub async fn serve(config: Config) -> Result<()> {
         machine_name: info.machine_name.clone(),
         app_version: info.app_version.clone(),
         capabilities: info.capabilities.clone(),
+        data_dir: data_dir.clone(),
+        workspaces_dir: config.workspaces_dir.clone(),
     });
 
     let websocket = match &config.websocket {

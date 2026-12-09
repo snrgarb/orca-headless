@@ -61,10 +61,10 @@ fn real_runtime_status_get_matches_the_discovery_file() -> Result<()> {
     );
 
     if !harness.cli_available() {
-        eprintln!(
-            "skipping the `orca status --json` half of TC-01: {}",
+        orca_conformance::cli::skip_cli(&format!(
+            "the `orca status --json` half of TC-01: {}",
             harness.cli().unavailable_reason()
-        );
+        ))?;
         return Ok(());
     }
 
@@ -157,10 +157,10 @@ fn real_runtime_answers_unimplemented_methods_with_method_not_found() -> Result<
         .is_some_and(|message| message.contains("not supported by orca-rs")));
 
     if !harness.cli_available() {
-        eprintln!(
-            "skipping the CLI half of TC-13: {}",
+        orca_conformance::cli::skip_cli(&format!(
+            "the CLI half of TC-13: {}",
             harness.cli().unavailable_reason()
-        );
+        ))?;
         return Ok(());
     }
 
@@ -193,14 +193,10 @@ fn sigterm_removes_the_discovery_file_and_the_socket() -> Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir_all(dir.path().join("xdg/run"))?;
 
-    let child = Command::new(env!("CARGO_BIN_EXE_orca-rs"))
-        .arg("serve")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", dir.path())
-        .env("ORCA_USER_DATA_PATH", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
-        .env("XDG_RUNTIME_DIR", dir.path().join("xdg/run"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca-rs"));
+    command.arg("serve");
+    orca_conformance::cli::apply_isolated_env(&mut command, dir.path());
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

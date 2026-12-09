@@ -7,7 +7,7 @@ use orca_conformance::{fixtures, Harness};
 fn status_reports_the_runtime_file_identity_and_capabilities() -> Result<()> {
     let mut harness = Harness::new()?;
     if !harness.cli_available() {
-        eprintln!("skipping TC-01: {}", harness.cli().unavailable_reason());
+        orca_conformance::cli::skip_cli(&harness.cli().unavailable_reason())?;
         return Ok(());
     }
 

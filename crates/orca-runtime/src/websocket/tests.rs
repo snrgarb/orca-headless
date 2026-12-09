@@ -31,11 +31,15 @@ fn runtime_info() -> RuntimeInfo {
 }
 
 fn registry() -> Registry {
+    // Transport tests never call store-backed handlers; a stable path is enough.
+    let data_dir = std::env::temp_dir().join("orca-rs-ws-tests");
     Registry::with_builtin(&HandlerContext {
         runtime_id: "rt-ws-test".into(),
         machine_name: "testhost".into(),
         app_version: orca_proto::APP_VERSION.into(),
         capabilities: Vec::new(),
+        workspaces_dir: data_dir.join("workspaces"),
+        data_dir,
     })
 }
 

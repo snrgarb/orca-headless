@@ -40,6 +40,9 @@ pub struct ServerSection {
     pub socket_name: String,
     pub keepalive_seconds: u64,
     pub max_request_bytes: usize,
+    /// Where `worktree.create` puts new checkouts. Defaults to
+    /// `<data_dir>/workspaces`, matching stock Orca's sibling workspace layout.
+    pub workspaces_dir: Option<PathBuf>,
 }
 
 impl Default for ServerSection {
@@ -48,6 +51,7 @@ impl Default for ServerSection {
             socket_name: DEFAULT_SOCKET_NAME.to_owned(),
             keepalive_seconds: DEFAULT_KEEPALIVE_SECONDS,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            workspaces_dir: None,
         }
     }
 }
@@ -134,6 +138,8 @@ fn validate_socket_name(name: &str) -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
+    /// Absolute directory new worktrees are created in.
+    pub workspaces_dir: PathBuf,
     pub server: ServerSection,
     pub logging: LoggingSection,
     pub websocket: Option<WebSocketSection>,
@@ -152,8 +158,14 @@ impl Config {
             data_dir_flag,
             std::env::var_os("HOME").as_deref().map(Path::new),
         )?;
+        let workspaces_dir = file
+            .server
+            .workspaces_dir
+            .clone()
+            .unwrap_or_else(|| data_dir.join("workspaces"));
         Ok(Self {
             data_dir,
+            workspaces_dir,
             server: file.server,
             logging: file.logging,
             websocket: file.websocket,

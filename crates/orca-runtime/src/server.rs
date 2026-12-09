@@ -339,11 +339,17 @@ mod tests {
     }
 
     fn builtin_registry(info: &RuntimeInfo) -> Registry {
+        // These server tests only exercise transport methods such as
+        // `status.get`; handlers that need the store are not called, so a
+        // stable path is enough for the context.
+        let data_dir = std::env::temp_dir().join("orca-rs-server-tests");
         Registry::with_builtin(&HandlerContext {
             runtime_id: info.runtime_id.clone(),
             machine_name: info.machine_name.clone(),
             app_version: info.app_version.clone(),
             capabilities: info.capabilities.clone(),
+            workspaces_dir: data_dir.join("workspaces"),
+            data_dir,
         })
     }
 
@@ -415,7 +421,7 @@ mod tests {
 
         send(
             &mut writer,
-            &json!({"id": "u1", "authToken": "secret", "method": "repo.list"}),
+            &json!({"id": "u1", "authToken": "secret", "method": "terminal.create"}),
         )
         .await;
         let reply = read_value(&mut reader).await.expect("error reply");

@@ -6,11 +6,22 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::Connection;
 
+// The `Connection` a handler opens belongs to this crate's API, so callers
+// should name the same `rusqlite` version without adding it themselves.
+pub use rusqlite;
+
+pub mod repos;
+pub mod worktrees;
+
 /// Name of the database file inside the runtime's data directory.
 pub const DB_FILE_NAME: &str = "orca-store.sqlite3";
+
+/// How long a connection waits for another writer before failing.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One forward migration, identified by the `PRAGMA user_version` it installs.
 #[derive(Debug, Clone, Copy)]
@@ -21,14 +32,50 @@ pub struct Migration {
 }
 
 /// Every migration, oldest first. Versions must be contiguous and ascending.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial",
-    sql: "CREATE TABLE runtime_meta (
-              key   TEXT PRIMARY KEY,
-              value TEXT NOT NULL
-          ) STRICT;",
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial",
+        sql: "CREATE TABLE runtime_meta (
+                  key   TEXT PRIMARY KEY,
+                  value TEXT NOT NULL
+              ) STRICT;",
+    },
+    Migration {
+        version: 2,
+        name: "0002_repos_and_worktrees",
+        sql: "CREATE TABLE repos (
+                  id                           TEXT PRIMARY KEY,
+                  name                         TEXT NOT NULL,
+                  path                         TEXT NOT NULL UNIQUE,
+                  kind                         TEXT NOT NULL,
+                  base_ref                     TEXT,
+                  hidden_at                    INTEGER,
+                  external_worktree_visibility TEXT,
+                  browser_profile_id           TEXT,
+                  created_at                   INTEGER NOT NULL
+              ) STRICT;
+
+              CREATE TABLE worktrees (
+                  id                 TEXT PRIMARY KEY,
+                  repo_id            TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                  name               TEXT NOT NULL,
+                  display_name       TEXT,
+                  path               TEXT NOT NULL,
+                  branch             TEXT NOT NULL,
+                  identity_key       TEXT NOT NULL,
+                  parent_worktree_id TEXT REFERENCES worktrees(id) ON DELETE SET NULL,
+                  active             INTEGER NOT NULL DEFAULT 0,
+                  created_at         INTEGER NOT NULL,
+                  UNIQUE (repo_id, name),
+                  UNIQUE (repo_id, path),
+                  UNIQUE (repo_id, branch)
+              ) STRICT;
+
+              CREATE INDEX worktrees_repo ON worktrees(repo_id);
+              CREATE INDEX worktrees_parent ON worktrees(parent_worktree_id);",
+    },
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -53,6 +100,10 @@ impl Store {
         // The data dir is already private, but keep the database's own mode
         // explicit as well.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        // Handlers open their own short-lived connection per request; give a
+        // concurrent writer a chance to finish instead of failing with BUSY.
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut connection)?;
         Ok(Self { connection, path })
     }
@@ -74,14 +125,19 @@ impl Store {
 }
 
 /// Apply every migration newer than the database's `user_version`, each in its
-/// own transaction.
+/// own immediate transaction.
+///
+/// The version is read inside the transaction so two processes opening a fresh
+/// store at the same time cannot both apply the same migration.
 pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
     for migration in MIGRATIONS {
-        let current: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: i64 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if migration.version <= current {
             continue;
         }
-        let transaction = connection.transaction()?;
         transaction.execute_batch(migration.sql)?;
         transaction.pragma_update(None, "user_version", migration.version)?;
         transaction.commit()?;
@@ -97,20 +153,22 @@ mod tests {
     fn open_applies_the_initial_migration_once() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let store = Store::open_in(dir.path())?;
-        assert_eq!(store.schema_version()?, 1);
+        assert_eq!(store.schema_version()?, 2);
         assert!(store.path().is_file());
 
         // A second open is a no-op, not a re-run.
         drop(store);
         let reopened = Store::open_in(dir.path())?;
-        assert_eq!(reopened.schema_version()?, 1);
+        assert_eq!(reopened.schema_version()?, 2);
 
-        let table: String = reopened.connection().query_row(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'runtime_meta'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(table, "runtime_meta");
+        for table in ["runtime_meta", "repos", "worktrees"] {
+            let name: String = reopened.connection().query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )?;
+            assert_eq!(name, table);
+        }
         Ok(())
     }
 
@@ -118,6 +176,23 @@ mod tests {
     fn migration_versions_are_contiguous() {
         for (index, migration) in MIGRATIONS.iter().enumerate() {
             assert_eq!(migration.version, index as i64 + 1);
+        }
+    }
+
+    #[test]
+    fn concurrent_first_opens_apply_the_migration_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    Store::open_in(&path).map(|store| store.schema_version())
+                })
+            })
+            .collect();
+        for handle in handles {
+            let version = handle.join().expect("thread joined").expect("open store");
+            assert_eq!(version.expect("schema version"), 2);
         }
     }
 }

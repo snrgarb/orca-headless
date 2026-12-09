@@ -85,8 +85,14 @@ impl RuntimeFile {
                 Ok(true)
             }
             Ok(_) => Ok(false),
+            // A missing file means another instance already cleaned up. Any
+            // other failure (an unreadable or malformed file) still leaves the
+            // file alone, but the operator should see why.
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Ok(false),
+            Err(error) => {
+                tracing::warn!(%error, "could not read orca-runtime.json before removing it");
+                Ok(false)
+            }
         }
     }
 

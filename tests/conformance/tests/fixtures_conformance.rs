@@ -104,10 +104,10 @@ fn cli_requests_match_the_golden_fixtures() -> Result<()> {
     // than failing on a machine without Orca installed.
     let probe = Harness::new()?;
     if !probe.cli_available() {
-        eprintln!(
-            "skipping CLI conformance: {}",
+        orca_conformance::cli::skip_cli(&format!(
+            "CLI conformance: {}",
             probe.cli().unavailable_reason()
-        );
+        ))?;
         return Ok(());
     }
     drop(probe);
