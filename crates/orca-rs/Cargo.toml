@@ -17,6 +17,7 @@ orca-runtime = { path = "../orca-runtime" }
 tokio.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 nix = { version = "0.32", features = ["signal", "process"] }
 orca-conformance = { path = "../../tests/conformance" }
 orca-proto = { path = "../orca-proto" }

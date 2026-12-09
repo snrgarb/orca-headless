@@ -2,6 +2,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use orca_proto::{capabilities, RuntimeFile, Transport, APP_VERSION};
@@ -12,6 +13,10 @@ use crate::host;
 use crate::ids;
 use crate::registry::{HandlerContext, Registry};
 use crate::server::{RuntimeInfo, Server};
+use crate::websocket::device_auth::{DeviceAuth, FileDeviceAuth};
+use crate::websocket::e2ee::E2eeKeypair;
+use crate::websocket::source::SourcePolicy;
+use crate::websocket::{WebSocketServer, WebSocketSettings};
 use crate::{shutdown, time};
 
 /// Run the runtime until SIGTERM/SIGINT.
@@ -50,13 +55,37 @@ pub async fn serve(config: Config) -> Result<()> {
         runtime_id: info.runtime_id.clone(),
     };
 
+    let mut transports = vec![Transport {
+        kind: "unix".into(),
+        endpoint: socket_path.to_string_lossy().into_owned(),
+    }];
+
+    let registry = Registry::with_builtin(&HandlerContext {
+        runtime_id: info.runtime_id.clone(),
+        machine_name: info.machine_name.clone(),
+        app_version: info.app_version.clone(),
+        capabilities: info.capabilities.clone(),
+    });
+
+    let websocket = match &config.websocket {
+        Some(section) => Some(
+            start_websocket(
+                section,
+                &data_dir,
+                &info,
+                &registry,
+                &config,
+                &mut transports,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+
     let runtime_file = RuntimeFile {
         runtime_id: info.runtime_id.clone(),
         pid: std::process::id(),
-        transports: vec![Transport {
-            kind: "unix".into(),
-            endpoint: socket_path.to_string_lossy().into_owned(),
-        }],
+        transports,
         auth_token: info.auth_token.clone(),
         started_at: time::now_iso8601(),
     };
@@ -68,20 +97,93 @@ pub async fn serve(config: Config) -> Result<()> {
         runtime_id = %info.runtime_id,
         pid = std::process::id(),
         socket = %socket_path.display(),
+        websocket = websocket.is_some(),
         "orca-rs runtime listening"
     );
 
-    let registry = Registry::with_builtin(&HandlerContext {
-        runtime_id: info.runtime_id.clone(),
-        machine_name: info.machine_name.clone(),
-        app_version: info.app_version.clone(),
-        capabilities: info.capabilities.clone(),
-    });
     let server = Server::new(info, registry, config.server_config());
-    let served = server.serve(listener, shutdown::shutdown_signal()).await;
-    served.context("serve the unix socket")?;
+    let served = match websocket {
+        Some((ws_server, ws_listener)) => {
+            serve_both(server, listener, ws_server, ws_listener).await
+        }
+        None => server.serve(listener, shutdown::shutdown_signal()).await,
+    };
+    served.context("serve the runtime transports")?;
     tracing::info!("orca-rs runtime stopped");
     Ok(())
+}
+
+/// Load the keypair, choose the source policy, bind the listener and publish
+/// its real endpoint (relevant when the port is 0).
+async fn start_websocket(
+    section: &crate::config::WebSocketSection,
+    data_dir: &Path,
+    info: &RuntimeInfo,
+    registry: &Registry,
+    config: &Config,
+    transports: &mut Vec<Transport>,
+) -> Result<(WebSocketServer, tokio::net::TcpListener)> {
+    let listen = section.listen_addr()?;
+    let settings = WebSocketSettings {
+        policy: SourcePolicy {
+            refuse_public: section.refuse_public,
+        },
+        ..WebSocketSettings::new(listen)
+    };
+    // Persist before binding: the effective policy is auditable even if the
+    // bind fails.
+    settings.policy.persist(data_dir)?;
+
+    let (listener, local) = WebSocketServer::bind(listen)
+        .await
+        .with_context(|| format!("bind the WebSocket listener on {listen}"))?;
+    let keypair = E2eeKeypair::load_or_create(data_dir)?;
+    let auth: Arc<dyn DeviceAuth> = Arc::new(FileDeviceAuth::new(data_dir));
+    let server = WebSocketServer::new(
+        info.clone(),
+        registry.clone(),
+        config.server_config(),
+        keypair,
+        auth,
+        WebSocketSettings {
+            listen: local,
+            ..settings
+        },
+    );
+    transports.push(Transport {
+        kind: "websocket".into(),
+        endpoint: format!("ws://{local}"),
+    });
+    tracing::info!(endpoint = %format!("ws://{local}"), "WebSocket transport enabled");
+    Ok((server, listener))
+}
+
+/// Run the unix and WebSocket servers until the process gets a shutdown signal.
+async fn serve_both(
+    server: Server,
+    unix_listener: UnixListener,
+    ws_server: WebSocketServer,
+    ws_listener: tokio::net::TcpListener,
+) -> std::io::Result<()> {
+    let (sender, receiver) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown::shutdown_signal().await;
+        let _ = sender.send(true);
+    });
+    let unix_receiver = receiver.clone();
+    tokio::try_join!(
+        server.serve(unix_listener, wait_for_shutdown(unix_receiver)),
+        ws_server.serve(ws_listener, wait_for_shutdown(receiver)),
+    )?;
+    Ok(())
+}
+
+async fn wait_for_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
+    while !*receiver.borrow() {
+        if receiver.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Create the data folder and force it to 0700.
@@ -115,10 +217,27 @@ fn bind_socket(path: &Path) -> Result<UnixListener> {
             }
         }
     }
-    let listener =
-        UnixListener::bind(path).with_context(|| format!("bind unix socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("make socket {} private", path.display()))?;
+    // The data directory is 0700; that is the real guard. Bind under a
+    // temporary name inside it, tighten the mode, then rename into place, so
+    // the socket never appears at its public path with a wider mode.
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let temporary = directory.join(format!(".s.{}", std::process::id()));
+    if temporary.exists() {
+        std::fs::remove_file(&temporary)
+            .with_context(|| format!("remove stale socket {}", temporary.display()))?;
+    }
+    let listener = UnixListener::bind(&temporary)
+        .with_context(|| format!("bind unix socket {}", temporary.display()))?;
+    let result = (|| {
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("make socket {} private", temporary.display()))?;
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("publish unix socket {}", path.display()))
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     Ok(listener)
 }
 

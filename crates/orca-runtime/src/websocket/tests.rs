@@ -1,0 +1,515 @@
+//! End-to-end tests for the WebSocket + E2EE v2 transport.
+//!
+//! The client half is a small implementation of the stock CLI's handshake built
+//! from the same primitives, so a byte-layout mistake shows up here as a
+//! decryption failure rather than a false pass.
+
+use std::net::Ipv4Addr;
+
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Value};
+use tokio_tungstenite::{connect_async, MaybeTlsStream};
+
+use super::*;
+use crate::registry::HandlerContext;
+use crate::websocket::device_auth::SeededDeviceAuth;
+
+type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn keypair() -> E2eeKeypair {
+    E2eeKeypair::from_secret([9u8; 32])
+}
+
+fn runtime_info() -> RuntimeInfo {
+    RuntimeInfo {
+        runtime_id: "rt-ws-test".into(),
+        auth_token: "unused-local-token".into(),
+        machine_name: "testhost".into(),
+        app_version: orca_proto::APP_VERSION.into(),
+        capabilities: Vec::new(),
+    }
+}
+
+fn registry() -> Registry {
+    Registry::with_builtin(&HandlerContext {
+        runtime_id: "rt-ws-test".into(),
+        machine_name: "testhost".into(),
+        app_version: orca_proto::APP_VERSION.into(),
+        capabilities: Vec::new(),
+    })
+}
+
+fn shared(auth: Arc<dyn DeviceAuth>, policy: SourcePolicy) -> Arc<Shared> {
+    shared_with_limit(auth, policy, 1024 * 1024)
+}
+
+fn shared_with_limit(
+    auth: Arc<dyn DeviceAuth>,
+    policy: SourcePolicy,
+    max_request_bytes: usize,
+) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: registry(),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes,
+        },
+        keypair: keypair(),
+        auth,
+        policy,
+        handshake_timeout: Duration::from_secs(5),
+        max_message_bytes: 1024 * 1024,
+    })
+}
+
+async fn serve(shared: Arc<Shared>) -> (SocketAddr, tokio::task::JoinHandle<io::Result<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let server = WebSocketServer { shared };
+    let task =
+        tokio::spawn(async move { server.serve(listener, std::future::pending::<()>()).await });
+    (addr, task)
+}
+
+async fn next_message(socket: &mut ClientSocket) -> Message {
+    tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("a frame within the timeout")
+        .expect("the socket is open")
+        .expect("the frame is valid")
+}
+
+fn close_code(message: &Message) -> Option<u16> {
+    match message {
+        Message::Close(Some(frame)) => match frame.code {
+            CloseCode::Library(code) => Some(code),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn hello_json(client: &E2eeKeypair, nonce: &[u8; 32]) -> Value {
+    json!({
+        "type": "e2ee_hello",
+        "v": 2,
+        "clientPublicKeyB64": client.public_key_b64(),
+        "clientNonceB64": STANDARD.encode(nonce),
+        "capabilities": {"framing": [2], "payloadKinds": ["text", "binary"]},
+        "context": {
+            "protocol": e2ee::PROTOCOL,
+            "initiator": "mobile",
+            "responder": "desktop",
+            "transport": "direct",
+        },
+    })
+}
+
+struct TestClient {
+    socket: ClientSocket,
+    keys: SessionKeys,
+    outbound: u64,
+    inbound: u64,
+}
+
+impl TestClient {
+    /// Complete hello → ready → sealed auth. `make_auth` receives the transcript
+    /// hash and returns the `e2ee_auth` object to seal.
+    async fn connect(
+        addr: SocketAddr,
+        make_auth: impl FnOnce(&[u8; 32]) -> Value,
+    ) -> Result<(Self, Value), String> {
+        let (mut socket, _) = connect_async(format!("ws://{addr}"))
+            .await
+            .map_err(|error| error.to_string())?;
+        let client = E2eeKeypair::from_secret([4u8; 32]);
+        let nonce = [5u8; 32];
+        let hello = hello_json(&client, &nonce);
+        socket
+            .send(Message::Text(hello.to_string()))
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let ready_message = next_message(&mut socket).await;
+        let Message::Text(ready_text) = ready_message else {
+            return Err("expected a text e2ee_ready".into());
+        };
+        let ready: Value = serde_json::from_str(&ready_text).map_err(|error| error.to_string())?;
+        if ready["type"] != "e2ee_ready" {
+            return Err(format!("expected e2ee_ready, got {ready}"));
+        }
+        let desktop_public: [u8; 32] =
+            decode_canonical_base64(ready["desktopPublicKeyB64"].as_str().expect("key"))
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("bad desktop key")?;
+        let desktop_nonce: [u8; 32] =
+            decode_canonical_base64(ready["desktopNonceB64"].as_str().expect("nonce"))
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("bad desktop nonce")?;
+
+        let hello_parsed = e2ee::validate_hello(&hello)?;
+        let transcript = e2ee::transcript(
+            &hello_parsed,
+            &desktop_public,
+            &nonce,
+            &desktop_nonce,
+            &hello_parsed.context,
+        );
+        let shared_key = client.shared_key(&desktop_public);
+        let keys = e2ee::derive_session_keys(&shared_key, &nonce, &desktop_nonce, &transcript);
+
+        let auth = make_auth(&keys.transcript_hash);
+        let frame = e2ee::seal_frame(
+            &keys.mobile_to_desktop,
+            &keys.session_id,
+            DIRECTION_MOBILE_TO_DESKTOP,
+            KIND_TEXT,
+            0,
+            auth.to_string().as_bytes(),
+        )
+        .ok_or("seal auth")?;
+        socket
+            .send(Message::Text(STANDARD.encode(frame)))
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let reply_message = next_message(&mut socket).await;
+        let Message::Text(reply_text) = reply_message else {
+            return Err("expected a sealed auth reply".into());
+        };
+        let sealed = decode_canonical_base64(&reply_text).ok_or("auth reply is not base64")?;
+        let payload = e2ee::open_frame(
+            &keys.desktop_to_mobile,
+            &keys.session_id,
+            DIRECTION_DESKTOP_TO_MOBILE,
+            KIND_TEXT,
+            0,
+            &sealed,
+        )
+        .ok_or("auth reply did not open")?;
+        let reply: Value = serde_json::from_slice(&payload).map_err(|error| error.to_string())?;
+        Ok((
+            Self {
+                socket,
+                keys,
+                outbound: 1,
+                inbound: 1,
+            },
+            reply,
+        ))
+    }
+
+    async fn send_request(&mut self, id: &str) {
+        let request = json!({"id": id, "method": "status.get"});
+        let frame = e2ee::seal_frame(
+            &self.keys.mobile_to_desktop,
+            &self.keys.session_id,
+            DIRECTION_MOBILE_TO_DESKTOP,
+            KIND_TEXT,
+            self.outbound,
+            request.to_string().as_bytes(),
+        )
+        .expect("seal request");
+        self.outbound += 1;
+        self.socket
+            .send(Message::Text(STANDARD.encode(frame)))
+            .await
+            .expect("send request");
+    }
+
+    async fn read_reply(&mut self) -> Value {
+        loop {
+            let message = next_message(&mut self.socket).await;
+            let Message::Text(text) = message else {
+                panic!("expected a sealed reply, got {message:?}");
+            };
+            let sealed = decode_canonical_base64(&text).expect("reply base64");
+            let payload = e2ee::open_frame(
+                &self.keys.desktop_to_mobile,
+                &self.keys.session_id,
+                DIRECTION_DESKTOP_TO_MOBILE,
+                KIND_TEXT,
+                self.inbound,
+                &sealed,
+            )
+            .expect("reply opens at the expected counter");
+            self.inbound += 1;
+            let value: Value = serde_json::from_slice(&payload).expect("reply JSON");
+            if value.get("_keepalive").is_none() {
+                return value;
+            }
+        }
+    }
+}
+
+fn token_auth(token: &str) -> impl FnOnce(&[u8; 32]) -> Value + '_ {
+    move |hash| {
+        json!({
+            "type": "e2ee_auth",
+            "v": 2,
+            "transcriptHashB64": STANDARD.encode(hash),
+            "deviceToken": token,
+        })
+    }
+}
+
+#[tokio::test]
+async fn token_handshake_and_rpc_counters_in_both_directions() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    assert_eq!(reply["v"], 2);
+
+    client.send_request("status-1").await;
+    let first = client.read_reply().await;
+    assert_eq!(first["ok"], true, "reply: {first}");
+    assert_eq!(first["id"], "status-1");
+    assert_eq!(first["result"]["runtimeId"], "rt-ws-test");
+
+    client.send_request("status-2").await;
+    let second = client.read_reply().await;
+    assert_eq!(second["id"], "status-2");
+    task.abort();
+}
+
+#[tokio::test]
+async fn ed25519_device_proof_authenticates() {
+    let signing = SigningKey::from_bytes(&[21u8; 32]);
+    let public = STANDARD.encode(signing.verifying_key().to_bytes());
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_key("dev-key", &public));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, |hash| {
+        let message = e2ee::device_proof_message("auth", hash);
+        let signature = signing.sign(&message);
+        json!({
+            "type": "e2ee_auth",
+            "v": 2,
+            "transcriptHashB64": STANDARD.encode(hash),
+            "deviceId": "dev-key",
+            "deviceProofB64": STANDARD.encode(signature.to_bytes()),
+        })
+    })
+    .await
+    .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    client.send_request("proof-status").await;
+    assert_eq!(client.read_reply().await["ok"], true);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_bad_proof_is_rejected_with_4001() {
+    let signing = SigningKey::from_bytes(&[22u8; 32]);
+    let other = SigningKey::from_bytes(&[23u8; 32]);
+    let public = STANDARD.encode(signing.verifying_key().to_bytes());
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_key("dev-key", &public));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, |hash| {
+        let message = e2ee::device_proof_message("auth", hash);
+        let signature = other.sign(&message);
+        json!({
+            "type": "e2ee_auth",
+            "v": 2,
+            "transcriptHashB64": STANDARD.encode(hash),
+            "deviceId": "dev-key",
+            "deviceProofB64": STANDARD.encode(signature.to_bytes()),
+        })
+    })
+    .await
+    .expect("handshake completes with a rejection frame");
+    assert_eq!(reply["error"]["code"], "unauthorized");
+    let close = next_message(&mut client.socket).await;
+    assert_eq!(close_code(&close), Some(CLOSE_UNAUTHORIZED));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_wrong_token_is_rejected_with_4001() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth("wrong"))
+        .await
+        .expect("handshake completes with a rejection frame");
+    assert_eq!(reply["error"]["code"], "unauthorized");
+    let close = next_message(&mut client.socket).await;
+    assert_eq!(close_code(&close), Some(CLOSE_UNAUTHORIZED));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_legacy_v1_hello_is_refused() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut socket, _) = connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    socket
+        .send(Message::Text(
+            json!({"type": "e2ee_hello", "publicKeyB64": STANDARD.encode([1u8; 32])}).to_string(),
+        ))
+        .await
+        .expect("send legacy hello");
+    let close = next_message(&mut socket).await;
+    assert_eq!(close_code(&close), Some(CLOSE_UNAUTHORIZED));
+    task.abort();
+}
+
+#[tokio::test]
+async fn five_tampered_frames_close_with_4003() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // Five frames that are valid base64 but not authentic.
+    for _ in 0..MAX_DECRYPT_FAILURES {
+        client
+            .socket
+            .send(Message::Text(STANDARD.encode([0u8; 96])))
+            .await
+            .expect("send a bad frame");
+    }
+    let close = next_message(&mut client.socket).await;
+    assert_eq!(close_code(&close), Some(CLOSE_DECRYPT_FAILURES));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_replayed_frame_is_rejected_and_counts_toward_4003() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // Capture the exact wire frame for a valid request.
+    let request = json!({"id": "replayed", "method": "status.get"});
+    let frame = e2ee::seal_frame(
+        &client.keys.mobile_to_desktop,
+        &client.keys.session_id,
+        DIRECTION_MOBILE_TO_DESKTOP,
+        KIND_TEXT,
+        client.outbound,
+        request.to_string().as_bytes(),
+    )
+    .expect("seal");
+    client.outbound += 1;
+    let wire = STANDARD.encode(&frame);
+    client
+        .socket
+        .send(Message::Text(wire.clone()))
+        .await
+        .expect("send");
+    assert_eq!(client.read_reply().await["ok"], true);
+
+    // Replaying the same counter must not answer again; it is a failure.
+    client
+        .socket
+        .send(Message::Text(wire))
+        .await
+        .expect("replay");
+    for _ in 1..MAX_DECRYPT_FAILURES {
+        client
+            .socket
+            .send(Message::Text(STANDARD.encode([1u8; 96])))
+            .await
+            .expect("send a bad frame");
+    }
+    let close = next_message(&mut client.socket).await;
+    assert_eq!(close_code(&close), Some(CLOSE_DECRYPT_FAILURES));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_request_over_the_transport_limit_is_refused() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_limit(auth, SourcePolicy::default(), 64)).await;
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let request = json!({
+        "id": "too-big",
+        "method": "status.get",
+        "params": {"pad": "x".repeat(256)},
+    });
+    let frame = e2ee::seal_frame(
+        &client.keys.mobile_to_desktop,
+        &client.keys.session_id,
+        DIRECTION_MOBILE_TO_DESKTOP,
+        KIND_TEXT,
+        client.outbound,
+        request.to_string().as_bytes(),
+    )
+    .expect("seal");
+    client.outbound += 1;
+    client
+        .socket
+        .send(Message::Text(STANDARD.encode(frame)))
+        .await
+        .expect("send");
+
+    let reply = client.read_reply().await;
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], "request_too_large");
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_public_peer_is_refused_before_the_hello() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let shared = shared(auth, SourcePolicy::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    // Inject a public peer address: 8.8.8.8 is never the real peer in a test.
+    let injected = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        handle_connection(stream, injected, shared).await;
+    });
+
+    let (mut socket, _) = connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    let close = next_message(&mut socket).await;
+    assert_eq!(close_code(&close), Some(CLOSE_UNAUTHORIZED));
+    task.abort();
+}
+
+#[tokio::test]
+async fn allow_public_lets_the_same_injected_peer_handshake() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let shared = shared(
+        auth,
+        SourcePolicy {
+            refuse_public: false,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let injected = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        handle_connection(stream, injected, shared).await;
+    });
+
+    let (_client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    task.abort();
+}

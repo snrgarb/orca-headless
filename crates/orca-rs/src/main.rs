@@ -8,12 +8,15 @@ const USAGE: &str = "\
 orca-rs: the lightweight Orca runtime
 
 USAGE:
-    orca-rs serve [--data-dir <path>] [--config <toml>]
+    orca-rs serve [--data-dir <path>] [--config <toml>] [--refuse-public|--allow-public]
 
 OPTIONS:
     --data-dir <path>   Where orca-runtime.json and the socket go.
                         Defaults to $ORCA_USER_DATA_PATH, else ~/.config/orca-rs.
     --config <toml>     Optional TOML configuration file.
+    --refuse-public     Refuse public source addresses on the WebSocket transport
+                        (the default; requires a [websocket] config section).
+    --allow-public      Allow public source addresses on the WebSocket transport.
     -h, --help          Print this help.
 ";
 
@@ -39,11 +42,15 @@ enum Invocation {
 struct ServeOptions {
     data_dir: Option<PathBuf>,
     config: Option<PathBuf>,
+    refuse_public: Option<bool>,
 }
 
 async fn serve(options: ServeOptions) -> Result<()> {
-    let config =
+    let mut config =
         orca_runtime::Config::load(options.data_dir.as_deref(), options.config.as_deref())?;
+    if let Some(refuse_public) = options.refuse_public {
+        config.set_refuse_public(refuse_public);
+    }
     orca_runtime::logging::init(&config.logging.level)?;
     orca_runtime::serve(config).await
 }
@@ -79,6 +86,8 @@ fn parse_serve(args: &[String]) -> Result<ServeOptions> {
             "--config" => {
                 options.config = Some(PathBuf::from(next_value(args, &mut index)?));
             }
+            "--refuse-public" => set_source_policy(&mut options, true)?,
+            "--allow-public" => set_source_policy(&mut options, false)?,
             other => {
                 if let Some(value) = other.strip_prefix("--data-dir=") {
                     options.data_dir = Some(PathBuf::from(value));
@@ -98,6 +107,15 @@ fn next_value(args: &[String], index: &mut usize) -> Result<String> {
     *index += 1;
     let value = args.get(*index).context("an option is missing its value")?;
     Ok(value.clone())
+}
+
+/// Set the source-address policy once; passing both flags is a usage error.
+fn set_source_policy(options: &mut ServeOptions, refuse_public: bool) -> Result<()> {
+    if options.refuse_public.is_some() {
+        bail!("use either --refuse-public or --allow-public, not both");
+    }
+    options.refuse_public = Some(refuse_public);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -120,6 +138,7 @@ mod tests {
             Invocation::Serve(ServeOptions {
                 data_dir: Some(PathBuf::from("/tmp/d")),
                 config: Some(PathBuf::from("/tmp/c.toml")),
+                refuse_public: None,
             })
         );
         Ok(())
@@ -131,6 +150,26 @@ mod tests {
             parse(&args(&["serve"]))?,
             Invocation::Serve(ServeOptions::default())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn source_policy_flags_are_recorded_and_mutually_exclusive() -> Result<()> {
+        assert_eq!(
+            parse(&args(&["serve", "--refuse-public"]))?,
+            Invocation::Serve(ServeOptions {
+                refuse_public: Some(true),
+                ..ServeOptions::default()
+            })
+        );
+        assert_eq!(
+            parse(&args(&["serve", "--allow-public"]))?,
+            Invocation::Serve(ServeOptions {
+                refuse_public: Some(false),
+                ..ServeOptions::default()
+            })
+        );
+        assert!(parse(&args(&["serve", "--refuse-public", "--allow-public"])).is_err());
         Ok(())
     }
 
