@@ -297,12 +297,56 @@ fn uninstall_ignores_a_tampered_manifest() -> Result<()> {
         stderr.contains(&stock_wrapper.display().to_string()),
         "the stock wrapper entry is reported: {stderr}"
     );
-    // The files the script did install are still removed.
+    // The files the script did install are still removed, but the manifest is
+    // kept: it still lists entries that were refused, and deleting it would
+    // hide them and orphan anything it names.
     assert!(!fixture.prefix.join("bin/orca-rs").exists());
     assert!(!fixture.prefix.join("bin/orca-ptyd").exists());
     assert!(!fixture.unit().exists());
-    assert!(!fixture.manifest().exists());
+    assert!(
+        fixture.manifest().is_file(),
+        "a manifest with rejected entries must be kept"
+    );
     assert!(stdout.contains("removed"), "{stdout}");
+    assert!(
+        stdout.contains("kept") && stdout.contains("rejected"),
+        "the kept manifest is explained: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn installing_through_a_symlinked_bin_directory_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let elsewhere = fixture.home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere)?;
+    std::fs::create_dir_all(&fixture.prefix)?;
+    std::os::unix::fs::symlink(&elsewhere, fixture.prefix.join("bin"))?;
+    let output = fixture.run(&["--dry-run"])?;
+    assert!(!output.status.success(), "a symlinked bin dir is refused");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert!(
+        !elsewhere.join("orca-rs").exists(),
+        "nothing may be written through the symlink"
+    );
+    Ok(())
+}
+
+#[test]
+fn installing_into_a_symlinked_unit_directory_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let elsewhere = fixture.home.path().join("elsewhere-units");
+    std::fs::create_dir_all(&elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, &fixture.unit_dir)?;
+    let output = fixture.run(&["--dry-run"])?;
+    assert!(!output.status.success(), "a symlinked unit dir is refused");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert!(
+        !elsewhere.join("orca-rs.service").exists(),
+        "nothing may be written through the symlink"
+    );
     Ok(())
 }
 
