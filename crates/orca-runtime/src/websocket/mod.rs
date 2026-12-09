@@ -959,6 +959,12 @@ async fn dispatch(
                             // Let the exchange finish and answer; the session is
                             // closed right after its reply (or immediately when
                             // its own locked read refused the ticket).
+                            #[cfg(test)]
+                            if method == "pairing.exchangeTicket" {
+                                crate::pairing::registry::exchange_gate::record_failure(
+                                    &session.device_id,
+                                );
+                            }
                             if method == "pairing.exchangeTicket" {
                                 reauth_failed = true;
                                 continue;

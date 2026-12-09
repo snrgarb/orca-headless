@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
 use super::*;
+use crate::pairing::registry::exchange_gate;
 use crate::pairing::registry::{seed_device, DeviceRegistry};
 use crate::registry::HandlerContext;
 use crate::websocket::device_auth::SeededDeviceAuth;
@@ -1163,6 +1164,10 @@ async fn a_ticket_can_be_exchanged_over_websocket_exactly_once() {
 /// write must not abort the exchange: the write commits on a blocking thread,
 /// so dropping the reply would leave a registered device behind a 4001. The
 /// success receipt is delivered, then the spent session is closed.
+///
+/// The exchange is really in flight: it pauses after its registry write until
+/// the test has observed a failed revalidation tick, so the tick is not a race
+/// against a one-millisecond timer.
 #[tokio::test]
 async fn an_exchange_reply_survives_the_revalidation_tick() {
     let dir = tempfile::tempdir().expect("temp");
@@ -1181,6 +1186,13 @@ async fn an_exchange_reply_survives_the_revalidation_tick() {
         .await
         .expect("handshake with the ticket");
     assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let failures = exchange_gate::watch_failures(&ticket.device_id);
+    let gate = exchange_gate::install(
+        dir.path(),
+        &ticket.device_id,
+        exchange_gate::Stage::AfterCommit,
+    );
     let token = "lasting-token-0001-abcdefghijklmnop";
     let request = json!({
         "id": "exchange",
@@ -1188,15 +1200,69 @@ async fn an_exchange_reply_survives_the_revalidation_tick() {
         "params": {"deviceToken": token},
     });
     send_sealed_request(&mut client, &request, KIND_TEXT).await;
-    // The 1 ms revalidation interval fires while the ticket is being consumed.
+
+    // The write committed and the handler is paused before its reply. Tick
+    // until revalidation has seen the spent ticket and failed.
+    gate.entered.notified().await;
+    expect_exchange_reauth_failure(&failures).await;
+    gate.release.notify_one();
+
+    // The success receipt still arrives, carrying the committed exchange.
     let reply = client.read_reply().await;
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["exchanged"], true, "{reply}");
-    // The committed write is visible even though the session ends right after.
     assert_eq!(
         registry.verify_token(token).as_deref(),
         Some(device_id.as_str())
     );
+    // Only then is the spent session closed.
+    expect_close(&mut client.socket, CLOSE_UNAUTHORIZED).await;
+    task.abort();
+}
+
+/// The negative half: when the exchange's own locked read refuses a revoked
+/// ticket and a revalidation tick has already failed, the session is closed
+/// without ever answering the exchange.
+#[tokio::test]
+async fn an_exchange_after_a_failed_tick_is_closed_without_a_reply() {
+    let dir = tempfile::tempdir().expect("temp");
+    let registry = DeviceRegistry::new(dir.path());
+    let ticket = registry.issue_ticket(None, 600).expect("issue");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(registry.clone());
+    let (addr, task) = serve(shared_with_data_and_reauth(
+        auth,
+        dir.path(),
+        Duration::from_millis(1),
+    ))
+    .await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth(ticket.token.as_str()))
+        .await
+        .expect("handshake with the ticket");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    let failures = exchange_gate::watch_failures(&ticket.device_id);
+    let gate = exchange_gate::install(
+        dir.path(),
+        &ticket.device_id,
+        exchange_gate::Stage::BeforeRead,
+    );
+    let request = json!({
+        "id": "exchange",
+        "method": "pairing.exchangeTicket",
+        "params": {"deviceToken": "lasting-token-0002-abcdefghijklmnop"},
+    });
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
+
+    // The exchange is paused before its locked read; revoke the device and
+    // wait until the tick refuses the dead credential.
+    gate.entered.notified().await;
+    assert!(registry.revoke(&ticket.device_id).expect("revoke"));
+    expect_exchange_reauth_failure(&failures).await;
+    gate.release.notify_one();
+
+    // The locked read now refuses the ticket; a dead session must not answer.
+    expect_close(&mut client.socket, CLOSE_UNAUTHORIZED).await;
     task.abort();
 }
 
@@ -1287,6 +1353,22 @@ async fn expect_close(socket: &mut ClientSocket, code: u16) {
         Some(code),
         "expected close {code}, got {message:?}"
     );
+}
+
+/// Wait until the revalidation timer has failed while this device's exchange
+/// was in flight. The exchange is held by [`exchange_gate`], so the only way
+/// the counter can move is a real tick.
+async fn expect_exchange_reauth_failure(counter: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering;
+
+    let wait = async {
+        while counter.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("the revalidation tick must fail while the exchange is in flight");
 }
 
 /// (a) A revoked device's already-open session is refused on its next request.

@@ -200,12 +200,29 @@ async fn exchange_ticket(
     let data_dir = context.data_dir.clone();
     let device_id = device_id.to_owned();
     let token = token.to_owned();
+    #[cfg(test)]
+    {
+        use crate::pairing::registry::exchange_gate;
+        exchange_gate::pause(&data_dir, &device_id, exchange_gate::Stage::BeforeRead).await;
+    }
+    #[cfg(test)]
+    let after_commit = (data_dir.clone(), device_id.clone());
     let outcome = tokio::task::spawn_blocking(move || {
         DeviceRegistry::new(&data_dir).exchange_ticket_named(&device_id, &token, name)
     })
     .await
     .map_err(|error| state_error("exchange a pairing ticket", error))?
     .map_err(|error| state_error("exchange a pairing ticket", error))?;
+    #[cfg(test)]
+    {
+        use crate::pairing::registry::exchange_gate;
+        exchange_gate::pause(
+            &after_commit.0,
+            &after_commit.1,
+            exchange_gate::Stage::AfterCommit,
+        )
+        .await;
+    }
     match outcome {
         Ok((device_id, _name)) => Ok(json!({ "deviceId": device_id, "exchanged": true })),
         // Every refusal looks like an unknown credential rather than describing
