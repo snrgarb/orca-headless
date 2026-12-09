@@ -5,15 +5,25 @@
 //! tests (and a seeded deployment) can populate with a known token or key. Rewire
 //! the trait implementation to the registry when OR-09 lands.
 
+use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use super::e2ee::{decode_canonical_base64, verify_device_proof};
 
 /// The file OR-09's registry will ultimately own.
 pub const DEVICES_FILE_NAME: &str = "orca-devices.json";
+/// Largest `orca-devices.json` this runtime will read.
+///
+/// The file is tiny (one record per paired device); anything larger is either
+/// corrupt or an attempt to make authentication allocate. Reads are capped at
+/// this size plus one byte so an oversized file is detected and refused instead
+/// of being slurped into memory.
+pub const DEVICES_FILE_MAX_BYTES: u64 = 1024 * 1024;
 
 /// What the transport needs from a device registry.
 pub trait DeviceAuth: Send + Sync {
@@ -34,22 +44,55 @@ struct DevicesFile {
     devices: Vec<DeviceRecord>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeviceRecord {
     device_id: String,
-    #[serde(default)]
-    device_token: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_token")]
+    device_token: Option<Zeroizing<String>>,
     #[serde(default)]
     public_key_b64: Option<String>,
 }
 
+/// Wrap a JSON string in [`Zeroizing`] so a device token read from disk is wiped
+/// when the record is dropped. (`Zeroizing` only implements `Deserialize` when
+/// the `zeroize/serde` feature is on, which this crate does not enable.)
+fn deserialize_optional_token<'de, D>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.map(Zeroizing::new))
+}
+
+/// Redacted on purpose: a `{:?}` must never print a device token.
+impl fmt::Debug for DeviceRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeviceRecord")
+            .field("device_id", &self.device_id)
+            .field(
+                "device_token",
+                &self.device_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("public_key_b64", &self.public_key_b64)
+            .finish()
+    }
+}
+
 /// A file-backed [`DeviceAuth`].
 ///
-/// The file is read per authentication attempt so a test or OR-09 can seed it
-/// while the runtime is running and a revoked device is not trusted until the
-/// next restart. A missing or malformed file denies everything (fail closed).
-#[derive(Debug, Clone)]
+/// The file is re-read on every authentication attempt so a test or OR-09 can
+/// seed or revoke a device while the runtime is running and a revoked token is
+/// refused on the very next attempt. A metadata-keyed cache is deliberately not
+/// used: `(mtime, len)` misses a same-length atomic rename within one timestamp
+/// tick and a same-length `cp -p`/restore that preserves mtime, and it served a
+/// revoked token in both cases. Auth is rare and bounded by the connection
+/// semaphore, so the read is cheap; the async caller runs it on
+/// [`tokio::task::spawn_blocking`]. A missing or malformed file denies
+/// everything (fail closed).
+#[derive(Debug)]
 pub struct FileDeviceAuth {
     path: PathBuf,
 }
@@ -61,24 +104,62 @@ impl FileDeviceAuth {
         }
     }
 
+    /// Read the device records now.
     fn records(&self) -> Vec<DeviceRecord> {
-        let Ok(raw) = std::fs::read(&self.path) else {
-            return Vec::new();
-        };
+        let raw = Zeroizing::new(match self.read_file() {
+            Some(raw) => raw,
+            None => return Vec::new(),
+        });
         serde_json::from_slice::<DevicesFile>(&raw)
             .map(|file| file.devices)
             .unwrap_or_default()
+    }
+
+    /// Read `orca-devices.json` only when it is a bounded, regular file.
+    ///
+    /// A symlink or a FIFO (or any other special file) is refused before it is
+    /// opened: opening a FIFO for reading blocks until a writer appears, which
+    /// would pin a blocking thread forever. The size check before the open stops
+    /// a huge file from being read; the `take` bound stops a file that grows
+    /// between the check and the read from being slurped. Every failure returns
+    /// `None`, which the caller treats as "no devices" (fail closed).
+    fn read_file(&self) -> Option<Vec<u8>> {
+        let metadata = std::fs::symlink_metadata(&self.path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return None;
+        }
+        if metadata.len() > DEVICES_FILE_MAX_BYTES {
+            return None;
+        }
+        let file = std::fs::File::open(&self.path).ok()?;
+        let mut raw = Vec::new();
+        file.take(DEVICES_FILE_MAX_BYTES + 1)
+            .read_to_end(&mut raw)
+            .ok()?;
+        if raw.len() as u64 > DEVICES_FILE_MAX_BYTES {
+            return None;
+        }
+        Some(raw)
     }
 }
 
 impl DeviceAuth for FileDeviceAuth {
     fn verify_token(&self, token: &str) -> bool {
+        // An empty token must never authenticate, even if a record itself has
+        // an empty `deviceToken`. Otherwise "" would match "" and every client
+        // that sends no token gets in.
+        if token.is_empty() {
+            return false;
+        }
         let provided = token.as_bytes();
         let mut matched = 0u8;
         for record in self.records() {
-            let Some(expected) = record.device_token else {
+            let Some(expected) = record.device_token.as_deref() else {
                 continue;
             };
+            if expected.is_empty() {
+                continue;
+            }
             // `ct_eq` is length-constant only; the loop still visits every
             // record so timing does not reveal which device matched.
             matched |= expected.as_bytes().ct_eq(provided).unwrap_u8();
@@ -185,6 +266,30 @@ mod tests {
     use base64::Engine as _;
     use ed25519_dalek::{Signer, SigningKey};
 
+    /// Serialize one record exactly as the runtime would read it. The encoded
+    /// length depends only on `token`, so two tokens of equal length produce
+    /// equal-length files (the condition the old cache missed).
+    fn devices_json(token: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "devices": [{
+                "deviceId": "dev-1",
+                "deviceToken": token,
+                "publicKeyB64": null,
+            }],
+        }))
+        .expect("serialize devices")
+    }
+
+    /// Write an equal-length replacement through a temp file and `rename` over
+    /// the target, the way an atomic rotation publishes a new token.
+    fn rotate_atomically(dir: &Path, token: &str) -> std::io::Result<PathBuf> {
+        let target = dir.join(DEVICES_FILE_NAME);
+        let temp = dir.join(".devices.next");
+        std::fs::write(&temp, devices_json(token))?;
+        std::fs::rename(&temp, &target)?;
+        Ok(target)
+    }
+
     #[test]
     fn seeded_token_verifies_against_the_file() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -197,6 +302,15 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_record_token_never_authenticates() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        seed_device(dir.path(), "empty-device", Some(""), None)?;
+        let auth = FileDeviceAuth::new(dir.path());
+        assert!(!auth.verify_token(""), "an empty token must never match");
+        Ok(())
+    }
+
+    #[test]
     fn missing_or_broken_file_denies_everything() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let auth = FileDeviceAuth::new(dir.path());
@@ -205,6 +319,134 @@ mod tests {
         std::fs::write(dir.path().join(DEVICES_FILE_NAME), b"not json")?;
         assert!(!auth.verify_token("anything"));
         Ok(())
+    }
+
+    #[test]
+    fn an_oversized_devices_file_denies_everything() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A parseable file that names a valid token, padded past the read cap:
+        // only the size cap can refuse it, and it must refuse everything.
+        let mut body = devices_json("tok-abc");
+        body.resize(DEVICES_FILE_MAX_BYTES as usize + 1, b' ');
+        std::fs::write(dir.path().join(DEVICES_FILE_NAME), &body)?;
+        let auth = FileDeviceAuth::new(dir.path());
+        assert!(
+            !auth.verify_token("tok-abc"),
+            "an oversized file must fail closed, not authenticate"
+        );
+        assert!(!auth.verify_token("anything"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_fifo_devices_file_denies_promptly() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(DEVICES_FILE_NAME);
+        let status = std::process::Command::new("mkfifo").arg(&path).status()?;
+        assert!(status.success(), "mkfifo failed");
+
+        // Check on a separate thread: opening a FIFO for reading blocks until a
+        // writer appears, so a missing file-type check would hang this call.
+        let auth = FileDeviceAuth::new(dir.path());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(auth.verify_token("anything"));
+        });
+        let authenticated = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("a FIFO at the devices path must be refused without hanging");
+        assert!(!authenticated);
+        Ok(())
+    }
+
+    #[test]
+    fn a_same_length_atomic_rotation_is_refused_immediately() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join(DEVICES_FILE_NAME);
+        std::fs::write(&target, devices_json("tok-aaa"))?;
+        let auth = FileDeviceAuth::new(dir.path());
+        assert!(auth.verify_token("tok-aaa"));
+
+        // Same token length, same byte length, no delay: a metadata cache keyed
+        // on `(mtime, len)` can see neither the rename nor a changed length.
+        let target = rotate_atomically(dir.path(), "tok-bbb")?;
+        assert_eq!(
+            std::fs::metadata(&target)?.len(),
+            devices_json("tok-aaa").len() as u64
+        );
+
+        assert!(
+            !auth.verify_token("tok-aaa"),
+            "the revoked token must be refused on the very next attempt"
+        );
+        assert!(auth.verify_token("tok-bbb"), "the rotated token must work");
+        Ok(())
+    }
+
+    #[test]
+    fn an_mtime_preserving_replace_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join(DEVICES_FILE_NAME);
+        std::fs::write(&target, devices_json("tok-aaa"))?;
+        let old_modified = std::fs::metadata(&target)?.modified()?;
+        let auth = FileDeviceAuth::new(dir.path());
+        assert!(auth.verify_token("tok-aaa"));
+
+        // `cp -p`, `rsync -t` and a restore keep mtime and length: the old
+        // cache would trust the replaced file forever.
+        let target = rotate_atomically(dir.path(), "tok-bbb")?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)?
+            .set_modified(old_modified)?;
+        assert_eq!(std::fs::metadata(&target)?.modified()?, old_modified);
+        assert_eq!(
+            std::fs::metadata(&target)?.len(),
+            devices_json("tok-aaa").len() as u64
+        );
+
+        assert!(
+            !auth.verify_token("tok-aaa"),
+            "an mtime-preserving replace is still a revoke"
+        );
+        assert!(auth.verify_token("tok-bbb"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_parse_error_still_fails_closed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join(DEVICES_FILE_NAME);
+        std::fs::write(&target, devices_json("tok-aaa"))?;
+        let auth = FileDeviceAuth::new(dir.path());
+        assert!(auth.verify_token("tok-aaa"));
+
+        // Same length, same mtime, but not JSON: every credential must fail.
+        let old_modified = std::fs::metadata(&target)?.modified()?;
+        let broken = vec![b'x'; devices_json("tok-aaa").len()];
+        let temp = dir.path().join(".devices.next");
+        std::fs::write(&temp, &broken)?;
+        std::fs::rename(&temp, &target)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)?
+            .set_modified(old_modified)?;
+
+        assert!(!auth.verify_token("tok-aaa"));
+        assert!(!auth.verify_token("anything"));
+        Ok(())
+    }
+
+    #[test]
+    fn device_debug_redacts_the_token() {
+        let record = DeviceRecord {
+            device_id: "dev-1".into(),
+            device_token: Some(Zeroizing::new("super-secret-token".into())),
+            public_key_b64: None,
+        };
+        let rendered = format!("{record:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
     }
 
     #[test]

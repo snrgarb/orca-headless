@@ -12,7 +12,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
 use super::*;
 use crate::registry::HandlerContext;
-use crate::websocket::device_auth::SeededDeviceAuth;
+use crate::websocket::device_auth::{seed_device, FileDeviceAuth, SeededDeviceAuth};
 
 type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -63,7 +63,66 @@ fn shared_with_limit(
         auth,
         policy,
         handshake_timeout: Duration::from_secs(5),
-        max_message_bytes: 1024 * 1024,
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        write_timeout: WRITE_TIMEOUT,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+    })
+}
+
+/// Shared state with an explicit connection cap, for the concurrency test.
+fn shared_with_cap(auth: Arc<dyn DeviceAuth>, max_connections: usize) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: registry(),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        write_timeout: WRITE_TIMEOUT,
+        max_connections,
+    })
+}
+
+/// Shared state with a short idle timeout, for the idle-session test.
+fn shared_with_idle(auth: Arc<dyn DeviceAuth>, idle_timeout: Duration) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: registry(),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout,
+        write_timeout: WRITE_TIMEOUT,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+    })
+}
+
+/// Shared state with a short write timeout, for the never-reading-peer test.
+fn shared_with_write_timeout(auth: Arc<dyn DeviceAuth>, write_timeout: Duration) -> Arc<Shared> {
+    Arc::new(Shared {
+        info: runtime_info(),
+        registry: registry(),
+        server: ServerConfig {
+            keepalive_interval: Duration::from_secs(3600),
+            max_request_bytes: 1024 * 1024,
+        },
+        keypair: keypair(),
+        auth,
+        policy: SourcePolicy::default(),
+        handshake_timeout: Duration::from_secs(5),
+        idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        write_timeout,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
     })
 }
 
@@ -160,8 +219,8 @@ impl TestClient {
             &desktop_nonce,
             &hello_parsed.context,
         );
-        let shared_key = client.shared_key(&desktop_public);
-        let keys = e2ee::derive_session_keys(&shared_key, &nonce, &desktop_nonce, &transcript);
+        let shared_key = client.shared_key(&desktop_public).ok_or("shared key")?;
+        let keys = e2ee::derive_session_keys(shared_key, &nonce, &desktop_nonce, &transcript);
 
         let auth = make_auth(&keys.transcript_hash);
         let frame = e2ee::seal_frame(
@@ -474,6 +533,101 @@ async fn a_request_over_the_transport_limit_is_refused() {
 }
 
 #[tokio::test]
+async fn an_all_zero_client_key_is_refused_before_e2ee_ready() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut socket, _) = connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    let hello = json!({
+        "type": "e2ee_hello",
+        "v": 2,
+        "clientPublicKeyB64": STANDARD.encode([0u8; 32]),
+        "clientNonceB64": STANDARD.encode([5u8; 32]),
+        "capabilities": {"framing": [2], "payloadKinds": ["text", "binary"]},
+        "context": {
+            "protocol": e2ee::PROTOCOL,
+            "initiator": "mobile",
+            "responder": "desktop",
+            "transport": "direct",
+        },
+    });
+    socket
+        .send(Message::Text(hello.to_string()))
+        .await
+        .expect("send an all-zero hello");
+
+    let first = next_message(&mut socket).await;
+    assert!(
+        matches!(first, Message::Close(_)),
+        "a weak key must never get e2ee_ready, got {first:?}"
+    );
+    assert_eq!(close_code(&first), Some(CLOSE_UNAUTHORIZED));
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_oversized_pre_auth_hello_is_refused() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (mut socket, _) = connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    // A valid hello padded with JSON whitespace: it parses, so only the 16 KiB
+    // pre-auth cap can reject it.
+    let hello = format!(
+        "{}{}",
+        hello_json(&E2eeKeypair::from_secret([4u8; 32]), &[5u8; 32]),
+        " ".repeat(PRE_AUTH_MAX_BYTES + 1)
+    );
+    socket
+        .send(Message::Text(hello))
+        .await
+        .expect("send an oversized hello");
+
+    let close = next_message(&mut socket).await;
+    assert_eq!(close_code(&close), Some(CLOSE_UNAUTHORIZED));
+    task.abort();
+}
+
+#[tokio::test]
+async fn connections_over_the_cap_are_refused() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_cap(auth, 1)).await;
+
+    // The first session holds the only permit for its lifetime.
+    let (_client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("first handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // The second connection must not complete the WebSocket handshake: the
+    // server drops the TCP stream before the upgrade rather than queueing.
+    assert!(
+        connect_async(format!("ws://{addr}")).await.is_err(),
+        "the connection over the cap must be refused"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_empty_token_is_rejected_even_when_a_record_is_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    seed_device(dir.path(), "empty-device", Some(""), None).expect("seed");
+    let auth: Arc<dyn DeviceAuth> = Arc::new(FileDeviceAuth::new(dir.path()));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+
+    let (_client, reply) = TestClient::connect(addr, token_auth(""))
+        .await
+        .expect("handshake completes with a rejection frame");
+    assert_eq!(reply["error"]["code"], "unauthorized");
+    task.abort();
+}
+
+#[tokio::test]
 async fn a_public_peer_is_refused_before_the_hello() {
     let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
     let shared = shared(auth, SourcePolicy::default());
@@ -482,8 +636,10 @@ async fn a_public_peer_is_refused_before_the_hello() {
     // Inject a public peer address: 8.8.8.8 is never the real peer in a test.
     let injected = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
     let task = tokio::spawn(async move {
+        let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
+        let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
         let (stream, _) = listener.accept().await.expect("accept");
-        handle_connection(stream, injected, shared).await;
+        serve_connection(stream, injected, shared, &permits, &refused).await;
     });
 
     let (mut socket, _) = connect_async(format!("ws://{addr}"))
@@ -507,13 +663,259 @@ async fn allow_public_lets_the_same_injected_peer_handshake() {
     let addr = listener.local_addr().expect("addr");
     let injected = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
     let task = tokio::spawn(async move {
+        let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
+        let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
         let (stream, _) = listener.accept().await.expect("accept");
-        handle_connection(stream, injected, shared).await;
+        serve_connection(stream, injected, shared, &permits, &refused).await;
     });
 
     let (_client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
         .await
         .expect("handshake");
     assert_eq!(reply["type"], "e2ee_authenticated");
+    task.abort();
+}
+
+#[tokio::test]
+async fn refused_public_peers_do_not_block_a_permitted_client() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    // One main permit: a single refused peer taking a main slot would starve
+    // the permitted client below.
+    let shared = shared_with_cap(auth, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let permits = Arc::new(Semaphore::new(1));
+    let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
+    let public = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+    // 64 peers open TCP but never upgrade. Each is classified public, so it can
+    // only consume a refusal permit; at most `DEFAULT_REFUSED_CONNECTIONS`
+    // stall in the refusal path and the rest are dropped.
+    let mut clients = Vec::new();
+    for _ in 0..64 {
+        clients.push(
+            tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("refused client connects"),
+        );
+    }
+    let mut refused_tasks = Vec::new();
+    for _ in 0..64 {
+        let (stream, _) = listener.accept().await.expect("accept a refused peer");
+        let shared = Arc::clone(&shared);
+        let permits = Arc::clone(&permits);
+        let refused = Arc::clone(&refused);
+        refused_tasks.push(tokio::spawn(async move {
+            serve_connection(stream, public, shared, &permits, &refused).await;
+        }));
+    }
+
+    // The main permit is untouched: a loopback client still handshakes while
+    // the refusal path is full.
+    let client =
+        tokio::spawn(async move { TestClient::connect(addr, token_auth("tok-abc")).await });
+    let (stream, _) = listener.accept().await.expect("accept the permitted peer");
+    let permitted_shared = Arc::clone(&shared);
+    let permitted_permits = Arc::clone(&permits);
+    let permitted_refused = Arc::clone(&refused);
+    let permitted = tokio::spawn(async move {
+        serve_connection(
+            stream,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            permitted_shared,
+            &permitted_permits,
+            &permitted_refused,
+        )
+        .await;
+    });
+
+    let (_client, reply) = client
+        .await
+        .expect("join the client")
+        .expect("the permitted client must handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    for task in refused_tasks {
+        task.abort();
+    }
+    permitted.abort();
+    drop(clients);
+}
+
+#[tokio::test]
+async fn an_idle_authenticated_session_is_closed_after_the_timeout() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared_with_idle(auth, Duration::from_millis(150))).await;
+
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // Send nothing: the server must release the session after the idle timeout.
+    let message = next_message(&mut client.socket).await;
+    assert!(
+        matches!(message, Message::Close(_)),
+        "an idle session must be closed, got {message:?}"
+    );
+    task.abort();
+}
+
+/// Serve like [`serve`], but hand back the main permit pool so a test can see
+/// when a session releases its slot.
+async fn serve_with_permits(
+    shared: Arc<Shared>,
+    permits: Arc<Semaphore>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let task = tokio::spawn(async move {
+        let refused = Arc::new(Semaphore::new(DEFAULT_REFUSED_CONNECTIONS));
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let shared = Arc::clone(&shared);
+            let permits = Arc::clone(&permits);
+            let refused = Arc::clone(&refused);
+            tokio::spawn(async move {
+                serve_connection(
+                    stream,
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    shared,
+                    &permits,
+                    &refused,
+                )
+                .await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// Send requests as fast as the socket accepts them and never read a reply.
+async fn flood_requests(mut client: TestClient) {
+    for counter in (client.outbound..).take(200_000) {
+        let request = json!({"id": format!("flood-{counter}"), "method": "status.get"});
+        let Some(frame) = e2ee::seal_frame(
+            &client.keys.mobile_to_desktop,
+            &client.keys.session_id,
+            DIRECTION_MOBILE_TO_DESKTOP,
+            KIND_TEXT,
+            counter,
+            request.to_string().as_bytes(),
+        ) else {
+            return;
+        };
+        if client
+            .socket
+            .send(Message::Text(STANDARD.encode(frame)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// The blocking regression: a peer that floods requests and never reads fills
+/// the server's send queue. The send times out, the socket is dropped without a
+/// graceful close, and the permit returns so a new client can connect.
+#[tokio::test]
+async fn a_peer_that_never_reads_releases_its_permit() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let shared = shared_with_write_timeout(auth, Duration::from_millis(200));
+    let permits = Arc::new(Semaphore::new(1));
+    let (addr, task) = serve_with_permits(shared, Arc::clone(&permits)).await;
+
+    let (client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "the authenticated session holds the only permit"
+    );
+
+    let flood = tokio::spawn(flood_requests(client));
+
+    // The server must time out the blocked send and release the permit well
+    // inside this deadline; the old unbounded close held it for 30 s+.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while permits.available_permits() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the server never released the permit of a peer that stopped reading"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The freed permit is usable again: a fresh client completes the handshake.
+    let (_second, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("a new client must connect after the flooded session is dropped");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    flood.abort();
+    task.abort();
+}
+
+/// Seal one request and send it with the given payload kind. Text frames carry
+/// canonical base64 of the sealed frame; binary frames carry the raw frame.
+async fn send_sealed_request(client: &mut TestClient, request: &Value, kind: u8) {
+    let counter = client.outbound;
+    let frame = e2ee::seal_frame(
+        &client.keys.mobile_to_desktop,
+        &client.keys.session_id,
+        DIRECTION_MOBILE_TO_DESKTOP,
+        kind,
+        counter,
+        request.to_string().as_bytes(),
+    )
+    .expect("seal");
+    client.outbound += 1;
+    let message = if kind == KIND_TEXT {
+        Message::Text(STANDARD.encode(frame))
+    } else {
+        Message::Binary(frame)
+    };
+    client.socket.send(message).await.expect("send request");
+}
+
+/// Requests at the wire cap must still dispatch after auth: the upgrade-time
+/// limit is smaller than the old 4 MiB but still fits a maximum-size message.
+#[tokio::test]
+async fn maximum_size_requests_still_fit_the_upgrade_cap() {
+    let auth: Arc<dyn DeviceAuth> = Arc::new(SeededDeviceAuth::with_token("tok-abc"));
+    let (addr, task) = serve(shared(auth, SourcePolicy::default())).await;
+    let (mut client, reply) = TestClient::connect(addr, token_auth("tok-abc"))
+        .await
+        .expect("handshake");
+    assert_eq!(reply["type"], "e2ee_authenticated");
+
+    // The stock CLI's text framing: sealing and base64 add ~82 bytes plus a
+    // third, so this request lands just under the ~1.06 MiB upgrade-time cap.
+    let request = json!({
+        "id": "full-size-text",
+        "method": "status.get",
+        "params": {"pad": "x".repeat(800_000)},
+    });
+    assert!(request.to_string().len() < 1024 * 1024);
+    send_sealed_request(&mut client, &request, KIND_TEXT).await;
+    assert_eq!(client.read_reply().await["ok"], true);
+
+    // A full 1 MiB plaintext request as a binary frame: it avoids the base64
+    // expansion, so the request cap is fully usable under the smaller wire cap.
+    let request = json!({
+        "id": "full-size-binary",
+        "method": "status.get",
+        "params": {"pad": "y".repeat(1_047_000)},
+    });
+    assert!(request.to_string().len() <= 1024 * 1024);
+    assert!(request.to_string().len() + 82 <= PRE_AUTH_WIRE_MAX_BYTES);
+    send_sealed_request(&mut client, &request, KIND_BINARY).await;
+    assert_eq!(client.read_reply().await["ok"], true);
+
     task.abort();
 }

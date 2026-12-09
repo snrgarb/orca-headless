@@ -6,10 +6,10 @@
 //! decision can be audited after a restart.
 
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// File name of the persisted source policy.
 pub const POLICY_FILE_NAME: &str = "runtime-network-source-policy.json";
@@ -120,26 +120,10 @@ impl SourcePolicy {
         write_atomic(&data_dir.join(POLICY_FILE_NAME), &file)
             .context("persist the network source policy")
     }
-
-    /// Read a previously persisted policy. A missing file is not an error; an
-    /// unreadable one is, so a corrupted policy never silently widens access.
-    pub fn load(data_dir: &Path) -> Result<Option<Self>> {
-        let path = PathBuf::from(data_dir).join(POLICY_FILE_NAME);
-        let raw = match std::fs::read(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("read the network source policy"),
-        };
-        let file: PolicyFile =
-            serde_json::from_slice(&raw).context("parse the network source policy")?;
-        Ok(Some(Self {
-            refuse_public: file.refuse_public,
-        }))
-    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PolicyFile {
     refuse_public: bool,
     updated_at: String,
@@ -246,19 +230,20 @@ mod tests {
     }
 
     #[test]
-    fn policy_round_trips_through_the_data_directory() -> Result<()> {
+    fn persist_writes_private_json() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let policy = SourcePolicy {
             refuse_public: false,
         };
         policy.persist(dir.path())?;
-        assert_eq!(SourcePolicy::load(dir.path())?, Some(policy));
-        assert_eq!(SourcePolicy::load(&dir.path().join("missing"))?, None);
 
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(dir.path().join(POLICY_FILE_NAME))?.permissions(),
-        ) & 0o777;
+        let path = dir.path().join(POLICY_FILE_NAME);
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path)?.permissions())
+                & 0o777;
         assert_eq!(mode, 0o600);
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(value["refusePublic"], false);
         Ok(())
     }
 }

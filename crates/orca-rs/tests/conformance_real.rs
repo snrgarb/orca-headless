@@ -233,6 +233,101 @@ fn sigterm_removes_the_discovery_file_and_the_socket() -> Result<()> {
     Ok(())
 }
 
+/// Spawn `orca-rs serve` with an isolated environment pointed at `dir`.
+fn spawn_isolated_serve(dir: &Path) -> Result<Child> {
+    Command::new(env!("CARGO_BIN_EXE_orca-rs"))
+        .arg("serve")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("ORCA_USER_DATA_PATH", dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("XDG_RUNTIME_DIR", dir.join("xdg/run"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn orca-rs serve")
+}
+
+/// Read a finished child's captured stderr.
+fn read_stderr(child: &mut Child) -> Option<String> {
+    use std::io::Read;
+    let mut stderr = child.stderr.take()?;
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Two runtimes starting together on one data dir: the lock lets exactly one
+/// serve and the other exits non-zero with a clear error.
+#[test]
+fn two_runtimes_starting_together_only_one_serves() -> Result<()> {
+    let harness = Harness::new()?;
+    let dir = harness.data_dir().to_path_buf();
+
+    // Spawn both before either can finish startup.
+    let mut first = ChildGuard(spawn_isolated_serve(&dir)?);
+    let mut second = ChildGuard(spawn_isolated_serve(&dir)?);
+
+    // The winner publishes the runtime file and accepts on its socket.
+    let runtime_file = wait_for_runtime(&dir)?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut loser_status: Option<ExitStatus> = None;
+    let mut loser_is_first = false;
+    while Instant::now() < deadline {
+        if let Some(status) = first.0.try_wait()? {
+            loser_status = Some(status);
+            loser_is_first = true;
+            break;
+        }
+        if let Some(status) = second.0.try_wait()? {
+            loser_status = Some(status);
+            loser_is_first = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let status = loser_status.context("neither runtime exited; both took the lock")?;
+    assert!(!status.success(), "the losing runtime must exit non-zero");
+
+    let (survivor, loser) = if loser_is_first {
+        (&mut second, &mut first)
+    } else {
+        (&mut first, &mut second)
+    };
+    assert!(
+        survivor.0.try_wait()?.is_none(),
+        "exactly one runtime must keep serving"
+    );
+    let stderr = read_stderr(&mut loser.0).unwrap_or_default();
+    assert!(
+        stderr.contains("already running"),
+        "unexpected loser stderr: {stderr}"
+    );
+
+    // The survivor really serves: raw status.get and, when installed, the
+    // stock `orca status --json` through the harness.
+    let frame = json!({
+        "id": "race-status",
+        "authToken": runtime_file.auth_token,
+        "method": "status.get",
+    });
+    let (reply, _closed) = harness.raw_request(&frame)?;
+    assert_eq!(reply["ok"], true, "reply: {reply}");
+
+    if harness.cli_available() {
+        let output = harness.run_cli(&["status".into(), "--json".into()])?;
+        assert_eq!(
+            output.exit_code(),
+            Some(0),
+            "orca status --json failed; stderr: {}",
+            output.stderr
+        );
+    }
+    Ok(())
+}
+
 /// Kill the child if an assertion bails out early.
 struct ChildGuard(Child);
 
