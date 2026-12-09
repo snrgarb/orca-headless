@@ -2490,10 +2490,46 @@ fn tc09j_auto_release_closes_a_settled_worker() -> Result<()> {
     run_create(&harness, &fixture, "auto release")?;
     let dispatch = start_worker(&harness, &fixture, "Finish, then be closed.", false)?;
 
+    // Record the terminal and its child before the release removes the row.
+    let shown = orca(
+        &harness,
+        &[
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            &dispatch,
+            "--json",
+        ],
+    )?;
+    let handle = string_at(&shown, "/terminal")?.to_owned();
+    let terminal = orca(
+        &harness,
+        &["terminal", "show", "--terminal", &handle, "--json"],
+    )?;
+    let pid = terminal["terminal"]["pid"]
+        .as_u64()
+        .with_context(|| format!("terminal show returned no pid: {terminal}"))?;
+
     // Settles first, then its terminal is closed without a worker-release.
     let shown = wait_worker_state(&harness, &dispatch, &["released"], Duration::from_secs(20))?;
     assert_eq!(shown["state"], "released", "{shown}");
     assert_eq!(shown["terminalState"], "released", "{shown}");
+
+    // Auto-release removes the terminal row and its child process, not just
+    // the dispatch state.
+    let listed = orca(&harness, &["terminal", "list", "--json"])?;
+    assert!(
+        !listed["terminals"]
+            .as_array()
+            .map(|rows| rows.iter().any(|row| row["handle"] == handle.as_str()))
+            .unwrap_or(false),
+        "the released worker's terminal row must be gone: {listed}"
+    );
+    let alive = kill(Pid::from_raw(pid as i32), None).is_ok();
+    assert!(
+        !alive,
+        "the released worker's child process {pid} must have exited"
+    );
     Ok(())
 }
 
