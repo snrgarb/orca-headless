@@ -82,9 +82,9 @@ pub struct LaunchContext<'a> {
     pub port: u16,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
-    /// The installed opencode major version. `None` in production, where it is
-    /// probed from `opencode --version` and cached; tests set it so they never
-    /// depend on the machine's opencode.
+    /// The installed opencode major version, probed with
+    /// [`installed_opencode_major`] by the async handlers that launch an agent.
+    /// Tests set it so they never depend on the machine's opencode.
     pub opencode_major: Option<u8>,
 }
 
@@ -272,8 +272,7 @@ fn prepare_hook_config(
             // `tui-idle` falls back to quiescence. An unknown version (probe
             // failed) is treated the same: a wrong config layer could stop
             // opencode from starting at all.
-            let major = opencode_major.or_else(|| installed_opencode_major(kind.binary()));
-            if !matches!(major, Some(version) if version >= 2) {
+            if !matches!(opencode_major, Some(version) if version >= 2) {
                 return Ok(HookWiring {
                     env: BTreeMap::new(),
                     settings: None,
@@ -298,63 +297,53 @@ fn prepare_hook_config(
 }
 
 /// How long the opencode version probe may take before the binary is killed.
-/// Only `--version` is run, once per binary path and process.
+/// Only `--version` is run, once per binary path after a successful probe.
 const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The installed opencode major version, cached for the life of the runtime.
-fn installed_opencode_major(binary: &str) -> Option<u8> {
+/// The installed opencode major version, probed off the async threads.
+///
+/// The probe may take up to [`VERSION_PROBE_TIMEOUT`], so it never runs on a
+/// runtime thread: it is awaited from the handlers that are about to launch
+/// opencode. Only a successful probe is cached; a failed or timed-out one is
+/// retried on the next launch (an agent binary can be installed later, and a
+/// cached failure would silently disable hooks until restart).
+pub async fn installed_opencode_major(binary: &str) -> Option<u8> {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<BTreeMap<String, Option<u8>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<BTreeMap<String, u8>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(cache) = cache.lock() {
-        if let Some(cached) = cache.get(binary) {
-            return *cached;
+        if let Some(version) = cache.get(binary) {
+            return Some(*version);
         }
     }
-    let detected = probe_opencode_major(binary);
+    let detected = probe_opencode_major(binary).await?;
     if let Ok(mut cache) = cache.lock() {
         cache.insert(binary.to_owned(), detected);
     }
-    detected
+    Some(detected)
 }
 
 /// Run `opencode --version` with a bounded wait and parse the major number.
-/// `--version` is the only invocation this runtime makes outside a PTY.
-fn probe_opencode_major(binary: &str) -> Option<u8> {
-    use std::io::Read;
-    let mut child = std::process::Command::new(binary)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + VERSION_PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+/// `--version` is the only invocation this runtime makes outside a PTY, and it
+/// runs as a `tokio` child so its 2 s cap never blocks a handler.
+async fn probe_opencode_major(binary: &str) -> Option<u8> {
+    let output = tokio::time::timeout(
+        VERSION_PROBE_TIMEOUT,
+        tokio::process::Command::new(binary)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    let mut text = String::new();
-    child.stdout.take()?.read_to_string(&mut text).ok()?;
-    parse_version_major(&text)
+    parse_version_major(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// `opencode v2.4.2`, `2.4.2` or a banner containing one of those.
@@ -601,6 +590,11 @@ fn write_claude_settings(path: &Path, script: &Path) -> Result<()> {
 /// `session.error`, `permission.asked`, `message.updated`,
 /// `session.text.ended`).
 ///
+/// opencode 2.4.2 delivers the payload under **`data`** (the `aH` event
+/// envelope: `{id, created, metadata, type, location, data}`); the v1 shape
+/// used `properties`. The plugin reads `event.data` and falls back to
+/// `event.properties`, so it keeps working on either.
+///
 /// It resolves the hook endpoint from the per-session endpoint file on every
 /// report, so a restarted runtime with a new ephemeral port keeps working
 /// without restarting opencode.
@@ -679,12 +673,13 @@ export default {
           signal: controller.signal,
         })) {
           const type = event?.type ?? ""
-          const properties = event?.properties ?? {}
+          // 2.x (`aH`) carries the payload under `data`; 1.x used `properties`.
+          const p = event?.data ?? event?.properties ?? {}
           if (type === "session.idle") {
             await report("idle", { last_assistant_message: lastAssistant })
             lastAssistant = ""
           } else if (type === "session.status") {
-            const status = properties.status?.type
+            const status = p.status?.type
             if (status === "busy") await report("working")
             else if (status === "idle") {
               await report("idle", { last_assistant_message: lastAssistant })
@@ -692,11 +687,13 @@ export default {
           } else if (type === "session.error") {
             await report("stop_failure")
           } else if (type === "permission.asked") {
-            await report("permission_request", { prompt: properties.action ?? "" })
+            // PermissionV1.Request: { id, sessionID, permission, patterns, … }.
+            await report("permission_request", { prompt: p.permission ?? p.action ?? "" })
           } else if (type === "session.text.ended") {
-            lastAssistant = properties.text ?? lastAssistant
+            lastAssistant = p.text ?? lastAssistant
           } else if (type === "message.updated") {
-            const info = properties.info
+            // SessionV1.Message is a role-discriminated `info` object.
+            const info = p.info
             if (info?.role === "user") {
               await report("user_prompt_submit", { prompt: messageText(info) })
             }
@@ -974,6 +971,49 @@ mod tests {
         assert_eq!(parse_version_major(""), None);
     }
 
+    #[tokio::test]
+    async fn a_successful_version_probe_is_cached_but_a_failure_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let binary = dir.path().join("opencode");
+        let counter = dir.path().join("probe-count");
+        let install = |body: &str| {
+            std::fs::write(
+                &binary,
+                format!("#!/bin/sh\necho x >> '{}'\n{body}", counter.display()),
+            )
+            .expect("write the fake binary");
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("make it executable");
+        };
+        let binary = binary.to_str().expect("utf-8 path");
+
+        // A failed probe must not be cached: a later success still takes effect.
+        install("exit 1");
+        assert_eq!(installed_opencode_major(binary).await, None);
+        install("echo 2.4.2");
+        assert_eq!(installed_opencode_major(binary).await, Some(2));
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .expect("counter")
+                .lines()
+                .count(),
+            2,
+            "the failed probe must have run before the successful one"
+        );
+
+        // A successful probe is cached: the binary is not run again.
+        assert_eq!(installed_opencode_major(binary).await, Some(2));
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .expect("counter")
+                .lines()
+                .count(),
+            2
+        );
+    }
+
     #[test]
     fn pane_plan_matches_the_launch_wiring() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1112,17 +1152,72 @@ if (typeof loaded.default?.setup !== "function") fail("default.setup is not a fu
 const events = channel()
 const cleanup = await loaded.default.setup({ event: { subscribe: () => events.stream() } })
 
-const firstHit = first.hit()
-events.push({ type: "session.idle", properties: {} })
-const idle = JSON.parse(new URLSearchParams(await withTimeout(firstHit, "first report")).get("payload"))
-if (idle.hook_event_name !== "idle") fail("first report was not idle: " + JSON.stringify(idle))
+// Push one event and return the hook payload the plugin reports for it.
+const reportFor = async (server, event, label) => {
+  const hit = server.hit()
+  events.push(event)
+  const body = new URLSearchParams(await withTimeout(hit, label)).get("payload")
+  return JSON.parse(body)
+}
 
+// The 2.x `aH` envelope carries the payload under `data`
+// ({id, created, metadata, type, location, data}).
+const busy = await reportFor(
+  first,
+  { type: "session.status", data: { status: { type: "busy" } } },
+  "session.status busy",
+)
+if (busy.hook_event_name !== "working") {
+  fail("session.status busy must report working: " + JSON.stringify(busy))
+}
+
+// PermissionV1.Request carries the prompt in `permission`.
+const asked = await reportFor(
+  first,
+  { type: "permission.asked", data: { permission: "Run the bash tool?" } },
+  "permission.asked",
+)
+if (asked.hook_event_name !== "permission_request") {
+  fail("permission.asked must report a permission request: " + JSON.stringify(asked))
+}
+if (asked.prompt !== "Run the bash tool?") {
+  fail("permission.asked must carry its prompt: " + JSON.stringify(asked))
+}
+
+// SessionV1.Message is role-discriminated under `info`.
+const submitted = await reportFor(
+  first,
+  { type: "message.updated", data: { info: { role: "user" } } },
+  "message.updated",
+)
+if (submitted.hook_event_name !== "user_prompt_submit") {
+  fail("a user message.updated must report a prompt submit: " + JSON.stringify(submitted))
+}
+
+// session.text.ended has no report of its own; the idle after it carries the text.
+events.push({ type: "session.text.ended", data: { text: "the final answer" } })
+const idle = await reportFor(first, { type: "session.idle", data: {} }, "session.idle")
+if (idle.hook_event_name !== "idle") fail("session.idle must report idle: " + JSON.stringify(idle))
+if (idle.last_assistant_message !== "the final answer") {
+  fail("session.text.ended text must reach the idle report: " + JSON.stringify(idle))
+}
+
+// A restarted runtime binds a new port; the plugin must re-read the endpoint.
 writeEndpoint(second.server.address().port)
-const secondHit = second.hit()
-events.push({ type: "session.error", properties: {} })
-const failed = JSON.parse(new URLSearchParams(await withTimeout(secondHit, "second report")).get("payload"))
+const failed = await reportFor(second, { type: "session.error", data: {} }, "session.error")
 if (failed.hook_event_name !== "stop_failure") {
-  fail("second report was not a failure: " + JSON.stringify(failed))
+  fail("session.error must report a failure: " + JSON.stringify(failed))
+}
+
+// The v1 fallback: the same fields under `properties` still work.
+writeEndpoint(first.server.address().port)
+const legacy = await reportFor(
+  first,
+  { type: "session.status", properties: { status: { type: "busy" } } },
+  "v1 properties",
+)
+if (legacy.hook_event_name !== "working") {
+  fail("the v1 properties fallback must still report working: " + JSON.stringify(legacy))
 }
 
 if (typeof cleanup === "function") await cleanup()
@@ -1153,7 +1248,12 @@ process.exit(0)
     #[test]
     fn the_opencode_plugin_loads_the_v2_way_and_rereads_the_endpoint() {
         let Some(node) = bundled_node() else {
-            eprintln!("skipping: no node found in the bundled runtime or on PATH");
+            // A missing Node is only a skip when the environment does not
+            // require the CLI: CI must fail here rather than lose the check.
+            if std::env::var("ORCA_RS_REQUIRE_CLI").as_deref() == Ok("1") {
+                panic!("ORCA_RS_REQUIRE_CLI=1 but no node was found in /opt/orca-server/runtimes or on PATH");
+            }
+            eprintln!("SKIPPED: no node found in the bundled runtime or on PATH");
             return;
         };
         let dir = tempfile::tempdir().expect("temp dir");

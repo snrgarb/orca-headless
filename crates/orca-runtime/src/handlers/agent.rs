@@ -156,6 +156,13 @@ async fn start_session(
     let token = new_id(ids::hook_token())?;
     let operation_id = request.operation_id.as_deref();
 
+    // The version probe can take up to 2 s, so it is awaited here and not in
+    // `prepare`, which the handlers call on a runtime thread.
+    let opencode_major = if request.agent == AgentKind::Opencode {
+        agent_launch::installed_opencode_major(request.agent.binary()).await
+    } else {
+        None
+    };
     let plan = {
         let launch_context = LaunchContext {
             data_dir: &context.data_dir,
@@ -167,7 +174,7 @@ async fn start_session(
             port: context.hooks.port(),
             model: request.model.as_deref(),
             effort: request.effort.as_deref(),
-            opencode_major: None,
+            opencode_major,
         };
         agent_launch::prepare(request.agent, &launch_context).map_err(|error| {
             RpcError::new(

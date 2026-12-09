@@ -328,7 +328,7 @@ struct NewTerminalRows {
 
 async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value, RpcError> {
     let request = CreateRequest::parse(&params::object(params)?)?;
-    let rows = insert_terminal_row(&context, &request)?;
+    let rows = insert_terminal_row(&context, &request).await?;
     let daemon = connect_or_spawn(&context).await?;
     let spawned = spawn_pty(&context, &daemon, &rows, &request).await;
     let created = match spawned {
@@ -363,10 +363,22 @@ async fn create(context: HandlerContext, params: Option<Value>) -> Result<Value,
 /// terminal even without `agent.launch`: it gets a session row and the per-pane
 /// hook environment, so `agent.list`, `agent.read` and `terminal wait --for
 /// tui-idle` work for it too.
-fn insert_terminal_row(
+async fn insert_terminal_row(
     context: &HandlerContext,
     request: &CreateRequest,
 ) -> Result<NewTerminalRows, RpcError> {
+    let agent = request
+        .command
+        .as_deref()
+        .and_then(crate::agent_launch::agent_from_command);
+    // Probe before the store is opened: a rusqlite connection is not `Send`, so
+    // it must not be held across this await.
+    let opencode_major = match agent {
+        Some(crate::agent_launch::AgentKind::Opencode) => {
+            crate::agent_launch::installed_opencode_major("opencode").await
+        }
+        _ => None,
+    };
     let store = open_store(context)?;
     let connection = store.connection();
     let worktree = resolve_worktree(connection, &request.worktree)?;
@@ -384,10 +396,6 @@ fn insert_terminal_row(
     )
     .map_err(selectors::store_error)?;
 
-    let agent = request
-        .command
-        .as_deref()
-        .and_then(crate::agent_launch::agent_from_command);
     let Some(kind) = agent else {
         return Ok(NewTerminalRows {
             worktree,
@@ -410,7 +418,7 @@ fn insert_terminal_row(
         port: context.hooks.port(),
         model: None,
         effort: None,
-        opencode_major: None,
+        opencode_major,
     };
     // The same per-launch hook wiring an `agent.launch` gets: claude a
     // `--settings` file, opencode the plugin content config. A real claude
@@ -1241,11 +1249,14 @@ async fn send(context: HandlerContext, params: Option<Value>) -> Result<Value, R
     let Some(pty_id) = row.pty_id.as_deref() else {
         return Ok(refused(&row.handle, "the terminal has exited"));
     };
+    let mut status = StoreSendStatus {
+        context: &context,
+        handle: &row.handle,
+    };
     // Mark working *before* the write. An agent can report idle the instant it
     // reads the input; marking afterwards would overwrite that idle with
     // `working` and make the next `tui-idle` wait run to its timeout.
-    let previous_status = mark_agent_working(&context, &row.handle);
-    match daemon.write(pty_id, &payload).await {
+    match send_with_working_status(&mut status, || daemon.write(pty_id, &payload)).await {
         Ok(()) => Ok(json!({
             "send": {
                 "accepted": true,
@@ -1254,13 +1265,55 @@ async fn send(context: HandlerContext, params: Option<Value>) -> Result<Value, R
             }
         })),
         Err(error) if pty_is_missing(&error) || is_pty_exited(&error) => {
-            restore_agent_status(&context, &row.handle, previous_status.as_deref());
             Ok(refused(&row.handle, "the terminal has exited"))
         }
+        Err(error) => Ok(refused(&row.handle, &pty_error(error).message)),
+    }
+}
+
+/// The status half of `send`, split out so a unit test can prove the ordering:
+/// working is recorded **before** the write, and a failed write restores only a
+/// status this call still owns.
+async fn send_with_working_status<S, Write, Fut>(status: &mut S, write: Write) -> anyhow::Result<()>
+where
+    S: SendStatus,
+    Write: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let previous = status.mark_working();
+    match write().await {
+        Ok(()) => Ok(()),
         Err(error) => {
-            restore_agent_status(&context, &row.handle, previous_status.as_deref());
-            Ok(refused(&row.handle, &pty_error(error).message))
+            status.restore(previous.as_deref());
+            Err(error)
         }
+    }
+}
+
+/// The two status operations `send` orders around the PTY write.
+trait SendStatus {
+    /// Record `working` and return the status it replaced, or `None` when the
+    /// session is finished (a done agent is never reopened by typing).
+    fn mark_working(&mut self) -> Option<String>;
+    /// Put `previous` back after a failed write, unless a hook moved the status
+    /// in the meantime.
+    fn restore(&mut self, previous: Option<&str>);
+}
+
+/// The production [`SendStatus`]: the session hosted by the terminal, in the
+/// store.
+struct StoreSendStatus<'a> {
+    context: &'a HandlerContext,
+    handle: &'a str,
+}
+
+impl SendStatus for StoreSendStatus<'_> {
+    fn mark_working(&mut self) -> Option<String> {
+        mark_agent_working(self.context, self.handle)
+    }
+
+    fn restore(&mut self, previous: Option<&str>) {
+        restore_agent_status(self.context, self.handle, previous);
     }
 }
 
@@ -1283,18 +1336,27 @@ fn refused(handle: &str, reason: &str) -> Value {
 /// Mark the agent hosted by a terminal as working before new input, so a stale
 /// `idle` observed before the input cannot satisfy the next `tui-idle` wait.
 /// Returns the status it replaced so a failed write can put it back.
+///
+/// A `done` or `exited` session is left alone: typing into a finished agent's
+/// still-open terminal must not make `agent list` claim it is working again.
 fn mark_agent_working(context: &HandlerContext, handle: &str) -> Option<String> {
     let store = open_store(context).ok()?;
     let connection = store.connection();
     let session = agents::find_by_terminal(connection, handle)
         .ok()
         .flatten()?;
+    if matches!(session.status.as_str(), "done" | "exited") {
+        return None;
+    }
     let previous = session.status;
     let _ = agents::set_status(connection, &session.id, "working", now());
     Some(previous)
 }
 
 /// Undo [`mark_agent_working`] when the PTY write never reached the agent.
+///
+/// Only a status that is still the `working` we set is restored: a hook that
+/// arrived while the write failed has newer information and wins.
 fn restore_agent_status(context: &HandlerContext, handle: &str, status: Option<&str>) {
     let Some(status) = status else {
         return;
@@ -1306,6 +1368,9 @@ fn restore_agent_status(context: &HandlerContext, handle: &str, status: Option<&
     let Ok(Some(session)) = agents::find_by_terminal(connection, handle) else {
         return;
     };
+    if session.status != "working" {
+        return;
+    }
     let _ = agents::set_status(connection, &session.id, status, now());
 }
 
@@ -2050,5 +2115,185 @@ mod tests {
         assert_eq!(env["ORCA_AGENT_HOOK_TOKEN"], "tok");
         assert_eq!(env["PATH"], "/usr/bin");
         assert!(!env.values().any(|value| value == "evil"));
+    }
+
+    // -----------------------------------------------------------------------
+    // `send` status ordering: working before the write, and never reopening a
+    // finished session
+    // -----------------------------------------------------------------------
+
+    /// A fake [`SendStatus`] whose store is a shared cell, so a test can make a
+    /// hook fire while `send_with_working_status` is between its two steps.
+    #[derive(Clone, Default)]
+    struct FakeStatus {
+        status: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    }
+
+    impl FakeStatus {
+        fn new(status: &str) -> Self {
+            Self {
+                status: std::rc::Rc::new(std::cell::RefCell::new(Some(status.to_owned()))),
+            }
+        }
+
+        fn set(&self, status: &str) {
+            *self.status.borrow_mut() = Some(status.to_owned());
+        }
+
+        fn get(&self) -> Option<String> {
+            self.status.borrow().clone()
+        }
+    }
+
+    impl SendStatus for FakeStatus {
+        fn mark_working(&mut self) -> Option<String> {
+            let previous = self.get();
+            self.set("working");
+            previous
+        }
+
+        fn restore(&mut self, previous: Option<&str>) {
+            if self.get().as_deref() != Some("working") {
+                return;
+            }
+            *self.status.borrow_mut() = previous.map(str::to_owned);
+        }
+    }
+
+    /// The old order (write, then mark) let this hook's idle be overwritten with
+    /// `working`; the new order marks first, so the idle sticks and the next
+    /// `tui-idle` wait returns promptly.
+    #[tokio::test]
+    async fn an_idle_hook_during_the_write_is_not_overwritten_by_the_mark() {
+        let status = FakeStatus::new("idle");
+        let hook = status.clone();
+        let mut gate = status.clone();
+        send_with_working_status(&mut gate, || {
+            // The agent reads the input and reports idle before the write
+            // returns, i.e. after the working mark.
+            hook.set("idle");
+            async { Ok(()) }
+        })
+        .await
+        .expect("the write succeeds");
+        assert_eq!(
+            status.get().as_deref(),
+            Some("idle"),
+            "the hook's idle must not be overwritten with working"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_restores_its_own_working_mark() {
+        let status = FakeStatus::new("idle");
+        let mut gate = status.clone();
+        let failed =
+            send_with_working_status(&mut gate, || async { anyhow::bail!("pty write failed") })
+                .await;
+        assert!(failed.is_err());
+        assert_eq!(status.get().as_deref(), Some("idle"));
+    }
+
+    fn test_context(data_dir: &Path) -> HandlerContext {
+        HandlerContext {
+            runtime_id: "rt".into(),
+            machine_name: "host".into(),
+            app_version: "test".into(),
+            capabilities: Vec::new(),
+            data_dir: data_dir.to_path_buf(),
+            workspaces_dir: data_dir.join("workspaces"),
+            hooks: crate::agent_hooks::AgentHooks::detached(),
+        }
+    }
+
+    fn seed_session(context: &HandlerContext, status: &str) {
+        let store = open_store(context).expect("open the store");
+        let connection = store.connection();
+        connection
+            .execute(
+                "INSERT INTO repos (id, name, path, kind, created_at)
+                 VALUES ('r1', 'r', '/tmp/r', 'local', 0)",
+                [],
+            )
+            .expect("insert a repo");
+        connection
+            .execute(
+                "INSERT INTO worktrees (id, repo_id, name, path, branch, identity_key, active, created_at)
+                 VALUES ('w1', 'r1', 'w', '/tmp/w', 'main', 'k', 0, 0)",
+                [],
+            )
+            .expect("insert a worktree");
+        terminals::insert(
+            connection,
+            &NewTerminal {
+                handle: "term_1",
+                worktree_id: Some("w1"),
+                pane_key: "pk",
+                title: None,
+                created_at: 0,
+            },
+        )
+        .expect("insert a terminal");
+        agents::insert(
+            connection,
+            &NewAgentSession {
+                id: "agent_1",
+                terminal_handle: "term_1",
+                worktree_id: "w1",
+                agent: "claude",
+                name: None,
+                status,
+                launch_token: "tok",
+                operation_id: None,
+                created_at: 0,
+            },
+        )
+        .expect("insert a session");
+    }
+
+    fn session_status(context: &HandlerContext) -> String {
+        let store = open_store(context).expect("open the store");
+        agents::find_by_terminal(store.connection(), "term_1")
+            .expect("query the session")
+            .expect("the session exists")
+            .status
+    }
+
+    #[test]
+    fn send_does_not_reopen_a_done_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let context = test_context(dir.path());
+        seed_session(&context, "done");
+        assert_eq!(mark_agent_working(&context, "term_1"), None);
+        assert_eq!(session_status(&context), "done");
+    }
+
+    #[test]
+    fn restore_leaves_a_status_a_hook_moved_alone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let context = test_context(dir.path());
+        seed_session(&context, "idle");
+
+        // The write marks working, then a hook says waiting before the write
+        // fails. Restoring the old idle would lose the hook's newer status.
+        assert_eq!(
+            mark_agent_working(&context, "term_1").as_deref(),
+            Some("idle")
+        );
+        {
+            let store = open_store(&context).expect("open the store");
+            agents::set_status(store.connection(), "agent_1", "waiting", now())
+                .expect("hook status");
+        }
+        restore_agent_status(&context, "term_1", Some("idle"));
+        assert_eq!(session_status(&context), "waiting");
+
+        // When nothing moved the status, the failed write restores it.
+        assert_eq!(
+            mark_agent_working(&context, "term_1").as_deref(),
+            Some("waiting")
+        );
+        restore_agent_status(&context, "term_1", Some("waiting"));
+        assert_eq!(session_status(&context), "waiting");
     }
 }

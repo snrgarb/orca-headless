@@ -171,29 +171,20 @@ impl AgentHooks {
 
     async fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
         let request = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
-            Ok(request) => match request? {
-                Some(request) => request,
-                None => return Ok(()),
-            },
-            Err(_) => return Ok(()),
+            Ok(Ok(ReadOutcome::Request(request))) => request,
+            Ok(Ok(ReadOutcome::TooLarge)) => {
+                write_response(&mut stream, 413, "hook body is too large").await?;
+                return Ok(());
+            }
+            Ok(Ok(ReadOutcome::Incomplete)) | Ok(Err(_)) | Err(_) => return Ok(()),
         };
         let response = self.dispatch(&request).await;
-        let (status, body) = match response {
-            Ok(()) => (200, "{}".to_owned()),
+        match response {
+            Ok(()) => write_response(&mut stream, 200, "{}").await?,
             Err(error) => {
-                let status = if error.status == 401 { 401 } else { 400 };
-                (status, json!({ "error": error.message }).to_string())
+                write_response(&mut stream, error.status, &error.message).await?;
             }
-        };
-        let reason = if status == 200 { "OK" } else { "Error" };
-        let head = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(body.as_bytes()).await?;
-        stream.flush().await?;
+        }
         Ok(())
     }
 
@@ -278,6 +269,24 @@ impl AgentHooks {
     }
 }
 
+/// Write one JSON response and close the connection. A non-200 body carries the
+/// error message, matching the hook listener's older single-response shape.
+async fn write_response(stream: &mut TcpStream, status: u16, message: &str) -> Result<()> {
+    let (reason, body) = match status {
+        200 => ("OK", "{}".to_owned()),
+        _ => ("Error", json!({ "error": message }).to_string()),
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct HookError {
     status: u16,
@@ -335,7 +344,16 @@ impl Request {
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
+/// What one read produced. `TooLarge` is a request whose declared body exceeds
+/// [`MAX_BODY_BYTES`]: the listener refuses it with 413 instead of truncating
+/// and parsing a partial payload.
+enum ReadOutcome {
+    Request(Request),
+    TooLarge,
+    Incomplete,
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<ReadOutcome> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -343,18 +361,18 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
             break position;
         }
         if buffer.len() > MAX_HEADER_BYTES {
-            return Ok(None);
+            return Ok(ReadOutcome::Incomplete);
         }
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
-            return Ok(None);
+            return Ok(ReadOutcome::Incomplete);
         }
         buffer.extend_from_slice(&chunk[..read]);
     };
     let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
     let mut lines = head.split("\r\n");
     let Some(request_line) = lines.next() else {
-        return Ok(None);
+        return Ok(ReadOutcome::Incomplete);
     };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_owned();
@@ -366,22 +384,30 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
         })
         .collect::<Vec<_>>();
 
-    let mut body = buffer[header_end + 4..].to_vec();
-    let expected = headers
+    let declared = headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, value)| value.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_BODY_BYTES);
-    while body.len() < expected {
+        .unwrap_or(0);
+    if declared > MAX_BODY_BYTES {
+        return Ok(ReadOutcome::TooLarge);
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    if body.len() > MAX_BODY_BYTES {
+        return Ok(ReadOutcome::TooLarge);
+    }
+    while body.len() < declared {
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..read]);
+        if body.len() > MAX_BODY_BYTES {
+            return Ok(ReadOutcome::TooLarge);
+        }
     }
-    body.truncate(expected);
-    Ok(Some(Request {
+    body.truncate(declared);
+    Ok(ReadOutcome::Request(Request {
         method,
         path,
         headers,
@@ -640,9 +666,9 @@ mod tests {
     // Listener caps: 64 connections, 1 MiB body, 16 KiB header, read timeout
     // -----------------------------------------------------------------------
 
-    /// Serve one connection over loopback and parse the request the server side
-    /// sees. The writer keeps the socket open so a partial request can be read.
-    async fn request_from_bytes(bytes: Vec<u8>) -> Option<Request> {
+    /// Serve one connection over loopback and return what the server side read.
+    /// The writer keeps the socket open so a partial request can be read.
+    async fn request_from_bytes(bytes: Vec<u8>) -> ReadOutcome {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let address = listener.local_addr().expect("address");
         let writer = tokio::spawn(async move {
@@ -652,9 +678,9 @@ mod tests {
             }
         });
         let (mut stream, _) = listener.accept().await.expect("accept");
-        let request = read_request(&mut stream).await.expect("read a request");
+        let outcome = read_request(&mut stream).await.expect("read a request");
         writer.abort();
-        request
+        outcome
     }
 
     #[tokio::test]
@@ -668,21 +694,55 @@ mod tests {
             "the test must exceed the header cap"
         );
         // No `\r\n\r\n`: the listener must stop at its header cap, not read on.
-        assert!(request_from_bytes(bytes).await.is_none());
+        assert!(matches!(
+            request_from_bytes(bytes).await,
+            ReadOutcome::Incomplete
+        ));
     }
 
     #[tokio::test]
-    async fn a_body_larger_than_one_mebibyte_is_truncated() {
-        let mut bytes = format!(
+    async fn a_declared_body_larger_than_one_mebibyte_is_refused() {
+        let bytes = format!(
             "POST /hook/claude HTTP/1.1\r\nHost: x\r\n\
              Content-Type: application/x-www-form-urlencoded\r\n\
              Content-Length: {}\r\n\r\n",
             MAX_BODY_BYTES * 2
         )
         .into_bytes();
-        bytes.extend(std::iter::repeat_n(b'x', MAX_BODY_BYTES));
-        let request = request_from_bytes(bytes).await.expect("a request");
-        assert_eq!(request.body.len(), MAX_BODY_BYTES);
+        assert!(matches!(
+            request_from_bytes(bytes).await,
+            ReadOutcome::TooLarge
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_hook_body_gets_a_413_response() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hooks = AgentHooks::start(dir.path().to_path_buf())
+            .await
+            .expect("start the listener");
+        let address = (std::net::Ipv4Addr::LOCALHOST, hooks.port());
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let head = format!(
+            "POST /hook/claude HTTP/1.1\r\nHost: x\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .expect("write the head");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+            .await
+            .expect("a response before the read timeout")
+            .expect("read the refusal");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 413"),
+            "an oversized body must be refused, not truncated: {response}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
