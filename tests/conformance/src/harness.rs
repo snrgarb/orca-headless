@@ -32,12 +32,13 @@ impl Harness {
     /// Create an isolated `ORCA_USER_DATA_PATH` in the system temp directory.
     ///
     /// The temp directory is mode 0700 and its name is short, so the unix socket
-    /// stays well under the ~107-byte path limit. If the configured temp
-    /// directory is unusually deep, fall back to `/tmp` for length alone.
+    /// stays well under the ~107-byte path limit. A temp dir that is too deep
+    /// fails with a message naming `TMPDIR` rather than falling back to a
+    /// hardcoded location.
     pub fn new() -> Result<Self> {
         let data = tempfile::Builder::new()
             .prefix("orca-rs-conformance-")
-            .tempdir_in(short_temp_root())
+            .tempdir_in(short_temp_root()?)
             .context("create harness temp dir")?;
         let data_path = data.path().to_path_buf();
         std::fs::create_dir_all(data_path.join("xdg/run"))?;
@@ -87,6 +88,18 @@ impl Harness {
         Ok(self)
     }
 
+    /// Stop the runtime under test, keeping its data folder and database.
+    ///
+    /// Used by restart tests: the next [`Harness::spawn_runtime`] on the same
+    /// harness sees the state the previous process left on disk.
+    pub fn stop_runtime(&mut self) {
+        if let Runtime::Child(child) = &mut self.runtime {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.runtime = Runtime::None;
+    }
+
     fn wait_for_runtime(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -125,7 +138,22 @@ impl Harness {
     /// Environment additions for a single case (capture-only cases such as the
     /// `ORCA_TERMINAL_HANDLE` paths). Never used to point at a live runtime.
     pub fn run_cli_with_env(&self, args: &[String], env: &[(String, String)]) -> Result<CliOutput> {
-        let mut cmd = cli::command(&self.cli, self.data.path(), &self.cwd);
+        self.run_cli_in_with_env(&self.cwd, args, env)
+    }
+
+    /// Run the stock CLI from `cwd`, for commands such as `worktree current`
+    /// that resolve the caller's directory.
+    pub fn run_cli_in(&self, cwd: &Path, args: &[String]) -> Result<CliOutput> {
+        self.run_cli_in_with_env(cwd, args, &[])
+    }
+
+    fn run_cli_in_with_env(
+        &self,
+        cwd: &Path,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<CliOutput> {
+        let mut cmd = cli::command(&self.cli, self.data.path(), cwd);
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -195,16 +223,25 @@ impl Drop for Harness {
 
 /// A temp root whose path still leaves room for the harness prefix, a random
 /// suffix and `/s.sock` under the ~107-byte unix socket limit.
-fn short_temp_root() -> PathBuf {
+///
+/// When the system temp dir is too deep, fail with the offending path rather
+/// than guessing at a shorter location; `TMPDIR` is the one knob that changes
+/// this.
+fn short_temp_root() -> Result<PathBuf> {
     // "orca-rs-conformance-" (20) + a 10-char random suffix + "/s.sock" (7).
     const OVERHEAD: usize = 37;
     const SOCKET_LIMIT: usize = 100;
+
     let root = std::env::temp_dir();
     if root.as_os_str().as_encoded_bytes().len() + OVERHEAD <= SOCKET_LIMIT {
-        root
-    } else {
-        PathBuf::from("/tmp")
+        return Ok(root);
     }
+    bail!(
+        "temp dir {} is too long for a unix socket ({} + {OVERHEAD} bytes must be at most \
+         {SOCKET_LIMIT}); set TMPDIR to a shorter path",
+        root.display(),
+        root.as_os_str().as_encoded_bytes().len()
+    )
 }
 
 #[derive(Debug)]

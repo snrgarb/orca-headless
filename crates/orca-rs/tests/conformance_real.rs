@@ -193,14 +193,10 @@ fn sigterm_removes_the_discovery_file_and_the_socket() -> Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir_all(dir.path().join("xdg/run"))?;
 
-    let child = Command::new(env!("CARGO_BIN_EXE_orca-rs"))
-        .arg("serve")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", dir.path())
-        .env("ORCA_USER_DATA_PATH", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
-        .env("XDG_RUNTIME_DIR", dir.path().join("xdg/run"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca-rs"));
+    command.arg("serve");
+    orca_conformance::cli::apply_isolated_env(&mut command, dir.path());
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

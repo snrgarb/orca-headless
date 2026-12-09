@@ -111,8 +111,9 @@ pub(crate) fn command(cli: &CliPaths, data_dir: &Path, cwd: &Path) -> Command {
 }
 
 /// Clear the environment and set exactly the variables a runtime or CLI child is
-/// allowed to see. Shared by the CLI command and `Harness::spawn_runtime`.
-pub(crate) fn apply_isolated_env(cmd: &mut Command, data_dir: &Path) {
+/// allowed to see. Shared by the CLI command, `Harness::spawn_runtime` and
+/// real-binary tests that spawn `orca-rs serve` themselves.
+pub fn apply_isolated_env(cmd: &mut Command, data_dir: &Path) {
     cmd.env_clear();
     // `PATH` is deliberately minimal: both children are invoked through
     // absolute paths and must not find helper binaries from the caller's shell.

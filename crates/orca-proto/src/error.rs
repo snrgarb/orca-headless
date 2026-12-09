@@ -11,6 +11,10 @@ pub mod codes {
     pub const UNAUTHORIZED: &str = "unauthorized";
     /// No handler is registered for the method.
     pub const METHOD_NOT_FOUND: &str = "method_not_found";
+    /// A selector named nothing the runtime stores.
+    pub const SELECTOR_NOT_FOUND: &str = "selector_not_found";
+    /// A request field was missing or not acceptable.
+    pub const INVALID_ARGUMENT: &str = "invalid_argument";
     /// The request frame exceeded the configured size cap.
     pub const REQUEST_TOO_LARGE: &str = "request_too_large";
     /// A handler failed unexpectedly.

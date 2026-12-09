@@ -10,6 +10,8 @@ description = "Wire types and protocol constants for the orca-rs runtime"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# Only for the one warning when the discovery file exists but cannot be read.
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -4,12 +4,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The current time as `2026-12-09T02:01:03.123Z`.
 pub fn now_iso8601() -> String {
-    let (seconds, millis) = match SystemTime::now().duration_since(UNIX_EPOCH) {
+    let (seconds, millis) = now_parts();
+    format_iso8601(seconds, millis)
+}
+
+/// The current time as milliseconds since the Unix epoch (0 before 1970).
+pub fn now_millis() -> i64 {
+    let (seconds, millis) = now_parts();
+    seconds
+        .saturating_mul(1_000)
+        .saturating_add(i64::from(millis))
+}
+
+fn now_parts() -> (i64, u32) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => (duration.as_secs() as i64, duration.subsec_millis()),
         // A clock before 1970 is not a reason to panic at startup.
         Err(_) => (0, 0),
-    };
-    format_iso8601(seconds, millis)
+    }
 }
 
 fn format_iso8601(seconds: i64, millis: u32) -> String {

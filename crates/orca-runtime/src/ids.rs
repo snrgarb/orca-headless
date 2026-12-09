@@ -12,6 +12,18 @@ pub fn auth_token() -> Result<String> {
     random_hex(32)
 }
 
+/// A stable-per-install identity for `worktree.lineageList`, `inst-` plus 12
+/// random bytes as hex.
+pub fn installation_id() -> Result<String> {
+    Ok(format!("inst-{}", random_hex(12)?))
+}
+
+/// A fresh repo id. Never starts with `folder:` or `worktree:`, which the CLI
+/// gives special meaning.
+pub fn repo_id() -> Result<String> {
+    Ok(format!("repo-{}", random_hex(8)?))
+}
+
 fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
     getrandom::fill(&mut buffer).context("gather entropy for the runtime identity")?;

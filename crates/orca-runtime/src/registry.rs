@@ -20,6 +20,10 @@ pub struct HandlerContext {
     pub machine_name: String,
     pub app_version: String,
     pub capabilities: Vec<String>,
+    /// The runtime's data folder; stateful families open the store from here.
+    pub data_dir: std::path::PathBuf,
+    /// Where `worktree.create` puts new checkouts.
+    pub workspaces_dir: std::path::PathBuf,
 }
 
 /// Method name → handler.
@@ -37,10 +41,12 @@ impl Registry {
     }
 
     /// The registry for a freshly started runtime: every method OR-02
-    /// implements.
+    /// implements, plus the repo and worktree families.
     pub fn with_builtin(context: &HandlerContext) -> Self {
         let mut registry = Self::new();
         registry.register("status.get", handlers::status::handler(context.clone()));
+        handlers::repo::register(&mut registry, context);
+        handlers::worktree::register(&mut registry, context);
         registry
     }
 
@@ -74,6 +80,8 @@ mod tests {
             machine_name: "host".into(),
             app_version: "1.4.279".into(),
             capabilities: Vec::new(),
+            data_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data"),
+            workspaces_dir: std::path::PathBuf::from("/tmp/orca-rs-test-data/workspaces"),
         }
     }
 
@@ -96,7 +104,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_methods_are_absent() {
         let registry = Registry::with_builtin(&context());
-        assert!(!registry.contains("repo.list"));
-        assert!(registry.call("repo.list", None).is_none());
+        assert!(registry.contains("repo.list"));
+        assert!(registry.contains("worktree.list"));
+        assert!(!registry.contains("terminal.create"));
+        assert!(registry.call("terminal.create", None).is_none());
     }
 }
