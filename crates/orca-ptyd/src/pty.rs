@@ -8,15 +8,17 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
 use nix::pty::{openpty, Winsize};
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -28,6 +30,15 @@ use crate::{DEFAULT_SCROLLBACK_BYTES, MAX_SCROLLBACK_BYTES};
 
 /// The read buffer the daemon uses per PTY.
 const READ_CHUNK: usize = 8192;
+
+/// How long a PTY write waits for the child to consume input before the call
+/// fails with an error instead of parking a thread forever.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Every fd from 3 up to this bound is marked close-on-exec in the forked
+/// child before `exec`, so no daemon fd (PTY masters included) leaks into a
+/// session.
+const CLOEXEC_FDS_UP_TO: RawFd = 1024;
 
 /// How a PTY should be created.
 #[derive(Debug, Clone)]
@@ -98,9 +109,23 @@ impl Pty {
         let pair = openpty(Some(&winsize), None).context("openpty")?;
         let master = pair.master;
         let slave = pair.slave;
+        // `openpty` does not set close-on-exec, so mark both ends now: without
+        // this the master and the slave leak into the child (and into every
+        // later child, which also delays the EIO/hangup of old PTYs). The
+        // master is non-blocking so neither the reader nor a writer can park a
+        // daemon thread on a stalled terminal.
+        set_cloexec(&master).context("mark PTY master close-on-exec")?;
+        set_cloexec(&slave).context("mark PTY slave close-on-exec")?;
+        set_nonblocking(&master).context("set PTY master non-blocking")?;
         let winsize_fd = master.try_clone().context("duplicate PTY master")?;
         let reader_fd = master.try_clone().context("duplicate PTY master")?;
         let writer_fd = master.try_clone().context("duplicate PTY master")?;
+        for fd in [&winsize_fd, &reader_fd, &writer_fd] {
+            set_cloexec(fd).context("mark PTY master duplicate close-on-exec")?;
+        }
+        // The duplicates share this file description, so the original handle
+        // can go; nothing else keeps the master open in the parent.
+        drop(master);
 
         let mut command = Command::new(&spec.argv[0]);
         command.args(&spec.argv[1..]);
@@ -111,8 +136,14 @@ impl Pty {
         if let Some(cwd) = spec.cwd.as_deref() {
             command.current_dir(cwd);
         }
-        command.stdin(Stdio::from(slave.try_clone().context("slave stdin")?));
-        command.stdout(Stdio::from(slave.try_clone().context("slave stdout")?));
+        let stdin = slave.try_clone().context("slave stdin")?;
+        set_cloexec(&stdin).context("mark slave stdin close-on-exec")?;
+        let stdout = slave.try_clone().context("slave stdout")?;
+        set_cloexec(&stdout).context("mark slave stdout close-on-exec")?;
+        command.stdin(Stdio::from(stdin));
+        command.stdout(Stdio::from(stdout));
+        // `slave` itself becomes stderr; std closes all three parent copies
+        // once the child has been spawned.
         command.stderr(Stdio::from(slave));
         // A new session plus the slave as controlling terminal is what makes
         // the child a real terminal job (`isatty`, job control, `stty`).
@@ -122,6 +153,10 @@ impl Pty {
                 if libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // Belt and braces: the CLOEXEC flags above already cover our
+                // fds, but mark anything else above stderr too so no future
+                // handle leaks into a session. Only async-signal-safe calls.
+                mark_inherited_fds_cloexec();
                 Ok(())
             });
         }
@@ -172,13 +207,35 @@ impl Pty {
     }
 
     /// Write bytes to the PTY as if typed.
+    ///
+    /// The master is non-blocking: when the child stops consuming input the
+    /// write waits for writability up to [`WRITE_TIMEOUT`] and then fails,
+    /// instead of blocking a daemon thread forever. Callers on the async side
+    /// run this on the blocking pool.
     pub fn write(&self, data: &[u8]) -> Result<()> {
         if self.has_exited() {
             bail!("PTY {} has exited", self.id);
         }
         let mut master = lock(&self.master);
-        master.write_all(data).context("write to PTY")?;
-        master.flush().context("flush PTY")?;
+        let mut remaining = data;
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        while !remaining.is_empty() {
+            match master.write(remaining) {
+                Ok(0) => bail!("PTY {} closed for writing", self.id),
+                Ok(written) => remaining = &remaining[written..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() || !wait_writable(master.as_raw_fd(), left) {
+                        bail!(
+                            "PTY {} did not accept input within {WRITE_TIMEOUT:?}",
+                            self.id
+                        );
+                    }
+                }
+                Err(error) => return Err(error).context("write to PTY"),
+            }
+        }
         Ok(())
     }
 
@@ -233,6 +290,11 @@ impl Pty {
         (bytes, cursor)
     }
 
+    /// Total bytes the PTY has produced so far.
+    pub fn cursor(&self) -> u64 {
+        self.shared.written.load(Ordering::SeqCst)
+    }
+
     /// Subscribe to output and exit events for this PTY.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<EventFrame> {
         self.shared.output.subscribe()
@@ -274,8 +336,89 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Mark `fd` close-on-exec so it is not inherited by a session.
+fn set_cloexec(fd: impl AsFd) -> Result<()> {
+    let raw = fd.as_fd();
+    let flags = fcntl(raw, FcntlArg::F_GETFD).context("read descriptor flags")?;
+    let flags = FdFlag::from_bits_truncate(flags) | FdFlag::FD_CLOEXEC;
+    fcntl(raw, FcntlArg::F_SETFD(flags)).context("set close-on-exec")?;
+    Ok(())
+}
+
+/// Put the master in non-blocking mode.
+fn set_nonblocking(fd: impl AsFd) -> Result<()> {
+    let raw = fd.as_fd();
+    let flags = fcntl(raw, FcntlArg::F_GETFL).context("read status flags")?;
+    let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+    fcntl(raw, FcntlArg::F_SETFL(flags)).context("set non-blocking mode")?;
+    Ok(())
+}
+
+/// Mark every fd above stderr close-on-exec in the forked child.
+///
+/// Runs between `fork` and `exec`, so it only uses async-signal-safe `fcntl(2)`
+/// calls over a fixed range: no allocation and no locks. The fds are marked
+/// rather than closed so the descriptor std uses to report an `exec` failure
+/// keeps working; everything is gone by the time the program runs either way.
+fn mark_inherited_fds_cloexec() {
+    let mut fd: RawFd = libc::STDERR_FILENO + 1;
+    while fd < CLOEXEC_FDS_UP_TO {
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        fd += 1;
+    }
+}
+
+/// Wait until `fd` is readable or hung up. Returns false when `poll` fails.
+fn wait_readable(fd: RawFd) -> bool {
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, -1) };
+        if ready > 0 {
+            return true;
+        }
+        if ready == 0 {
+            return false;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// Wait until `fd` accepts a write, for at most `limit`. Returns false when
+/// the time ran out or `poll` failed.
+fn wait_writable(fd: RawFd, limit: Duration) -> bool {
+    let millis = limit.as_millis().clamp(1, i32::MAX as u128) as i32;
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, millis) };
+        if ready > 0 {
+            return true;
+        }
+        if ready == 0 {
+            return false;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
 fn spawn_reader(fd: OwnedFd, pty_id: String, shared: Arc<Shared>) {
     let mut file = File::from(fd);
+    let raw = file.as_raw_fd();
     let spawned = thread::Builder::new()
         .name(format!("ptyd-reader-{pty_id}"))
         .spawn(move || {
@@ -298,6 +441,11 @@ fn spawn_reader(fd: OwnedFd, pty_id: String, shared: Arc<Shared>) {
                         });
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if !wait_readable(raw) {
+                            break;
+                        }
+                    }
                     Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
                     Err(error) => {
                         tracing::debug!(pty = %pty_id, %error, "PTY read failed");

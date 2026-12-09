@@ -82,12 +82,22 @@ pub fn spawn_daemon(data_dir: &Path, options: &SpawnOptions) -> Result<u32> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));
-    let child = command
+    let mut child = command
         .spawn()
         .with_context(|| format!("spawn {} for {}", binary.display(), data_dir.display()))?;
     let pid = child.id();
-    // Dropping the handle does not kill the child; the daemon is detached.
-    drop(child);
+    // The daemon may already have detached from this process (`setsid`), but
+    // the launcher is still its parent: reap it in the background so a runtime
+    // that lives for days never accumulates a zombie. When the runtime exits
+    // first, the thread dies with it and the daemon is reparented.
+    let reaper = std::thread::Builder::new()
+        .name("orca-ptyd-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(error) = reaper {
+        tracing::warn!(%error, "could not start the orca-ptyd reaper thread");
+    }
     Ok(pid)
 }
 

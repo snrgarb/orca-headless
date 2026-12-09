@@ -80,6 +80,20 @@ fn decode_symbol(byte: u8) -> Result<u32, DecodeError> {
     }
 }
 
+/// The number of bytes a standard base64 string decodes to, without decoding.
+///
+/// Saturating on malformed input: the caller uses it for offsets, and a hostile
+/// or buggy peer must not be able to underflow it into a panic.
+pub fn decoded_len(text: &str) -> usize {
+    let padding = text
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count()
+        .min(2);
+    (text.len() / 4 * 3).saturating_sub(padding)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode, encode};
@@ -116,5 +130,20 @@ mod tests {
         assert!(decode("Z").is_err());
         assert!(decode("Zg===").is_err());
         assert!(decode("Zg=$").is_err());
+    }
+
+    #[test]
+    fn decoded_len_matches_decode() {
+        for len in 0..32 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 % 256) as u8).collect();
+            assert_eq!(crate::codec::decoded_len(&encode(&data)), data.len());
+        }
+    }
+
+    #[test]
+    fn decoded_len_never_underflows_on_garbage() {
+        for text in ["", "=", "==", "===", "Z", "%%%%", "aGk"] {
+            assert!(crate::codec::decoded_len(text) <= text.len());
+        }
     }
 }

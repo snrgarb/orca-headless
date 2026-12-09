@@ -14,20 +14,21 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
+use crate::frame::{self, Frame};
 use crate::protocol::{
     AttachParams, AttachResult, CreateParams, CreateResult, EventFrame, HelloParams, HelloResult,
     ListResult, PtyInfo, PtyParams, RequestFrame, ResizeParams, ResponseFrame, SignalParams,
     SnapshotResult, WriteParams,
 };
 use crate::spawn::{self, SpawnOptions};
-use crate::{codec, socket_path, token_path, PROTOCOL_VERSION};
+use crate::{codec, socket_path, token_path, MAX_DAEMON_FRAME_BYTES, PROTOCOL_VERSION};
 
 /// How long a request may take before the client gives up.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -118,6 +119,11 @@ pub struct PtyOutput {
     /// The exit status at attach time.
     pub exit_status: Option<crate::protocol::ExitStatus>,
     events: broadcast::Receiver<EventFrame>,
+    /// Byte offset the consumer has been handed up to, so stale chunks from
+    /// before the snapshot are skipped and a real gap is reported.
+    next_offset: u64,
+    /// A frame held back because a gap marker had to be reported first.
+    pending: Option<EventFrame>,
 }
 
 impl PtyOutput {
@@ -126,19 +132,100 @@ impl PtyOutput {
         &self.pty_id
     }
 
-    /// The next output or exit event for this PTY.
+    /// The byte offset the consumer has been handed up to.
+    pub fn next_offset(&self) -> u64 {
+        self.next_offset
+    }
+
+    /// The next output, exit or gap event for this PTY.
+    ///
+    /// Output chunks that the attach snapshot already covered are skipped, and
+    /// any discontinuity (client lag or a daemon subscription dropped for a
+    /// slow client) is reported as an [`EventFrame::Gap`]: the caller should
+    /// re-attach to take a fresh snapshot when it cannot tolerate the loss.
     pub async fn next(&mut self) -> Option<EventFrame> {
+        if let Some(frame) = self.pending.take() {
+            if let EventFrame::Output { offset, data, .. } = &frame {
+                let end = offset.saturating_add(codec::decoded_len(data) as u64);
+                self.next_offset = self.next_offset.max(end);
+            }
+            return Some(frame);
+        }
         loop {
             match self.events.recv().await {
+                Ok(EventFrame::Output {
+                    pty_id,
+                    offset,
+                    data,
+                }) => {
+                    if pty_id != self.pty_id {
+                        continue;
+                    }
+                    let end = offset.saturating_add(codec::decoded_len(&data) as u64);
+                    if end <= self.next_offset {
+                        // The snapshot already covered this chunk.
+                        continue;
+                    }
+                    if offset > self.next_offset {
+                        // A chunk arrived past where we are: report the gap,
+                        // then hand the chunk over on the next call.
+                        let gap = EventFrame::Gap {
+                            pty_id: self.pty_id.clone(),
+                            skipped: 1,
+                            cursor: self.next_offset,
+                        };
+                        self.pending = Some(EventFrame::Output {
+                            pty_id,
+                            offset,
+                            data,
+                        });
+                        return Some(gap);
+                    }
+                    if offset < self.next_offset {
+                        // Stale prefix: drop the bytes the snapshot rendered.
+                        let Some(trimmed) =
+                            trim_prefix(&data, (self.next_offset - offset) as usize)
+                        else {
+                            continue;
+                        };
+                        let offset = self.next_offset;
+                        self.next_offset += trimmed.len() as u64;
+                        return Some(EventFrame::Output {
+                            pty_id: self.pty_id.clone(),
+                            offset,
+                            data: codec::encode(&trimmed),
+                        });
+                    }
+                    self.next_offset = end;
+                    return Some(EventFrame::Output {
+                        pty_id,
+                        offset,
+                        data,
+                    });
+                }
                 Ok(event) if event.pty_id() == self.pty_id => return Some(event),
                 Ok(_) => continue,
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(pty = %self.pty_id, skipped, "client output lagged");
+                    return Some(EventFrame::Gap {
+                        pty_id: self.pty_id.clone(),
+                        skipped,
+                        cursor: self.next_offset,
+                    });
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     }
+}
+
+/// Drop the first `skip` decoded bytes of a base64 chunk.
+fn trim_prefix(data: &str, skip: usize) -> Option<Vec<u8>> {
+    let bytes = codec::decode(data).ok()?;
+    if skip >= bytes.len() {
+        return None;
+    }
+    Some(bytes[skip..].to_vec())
 }
 
 impl Client {
@@ -362,6 +449,8 @@ impl Client {
             exited: attached.exited,
             exit_status: attached.exit_status,
             events,
+            next_offset: attached.cursor,
+            pending: None,
         })
     }
 
@@ -394,9 +483,30 @@ async fn read_loop(
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<ResponseFrame>>>>,
     events: broadcast::Sender<EventFrame>,
 ) {
-    let mut lines = BufReader::new(read_half).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let value: Value = match serde_json::from_str(&line) {
+    let mut reader = BufReader::new(read_half);
+    loop {
+        let frame = match frame::read_frame(&mut reader, MAX_DAEMON_FRAME_BYTES).await {
+            Ok(frame) => frame,
+            Err(error) => {
+                tracing::debug!(%error, "daemon connection read failed");
+                break;
+            }
+        };
+        let line = match frame {
+            Frame::Line(line) => line,
+            Frame::Eof => break,
+            Frame::Oversized => {
+                // The same bounded read protects the client: a buggy or hostile
+                // daemon cannot make the runtime buffer an unbounded line.
+                tracing::warn!(
+                    limit = MAX_DAEMON_FRAME_BYTES,
+                    "daemon sent an oversized frame; dropping the connection"
+                );
+                break;
+            }
+        };
+        let text = String::from_utf8_lossy(&line);
+        let value: Value = match serde_json::from_str(text.trim()) {
             Ok(value) => value,
             Err(error) => {
                 tracing::warn!(%error, "ignoring malformed daemon frame");
@@ -424,10 +534,126 @@ async fn read_loop(
             Err(error) => tracing::warn!(%error, id, "ignoring malformed daemon response"),
         }
     }
+    // The connection is gone: fail every request still waiting instead of
+    // letting it sit until its timeout.
+    lock(&pending).clear();
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{codec, PtyOutput};
+    use crate::protocol::EventFrame;
+    use tokio::sync::broadcast;
+
+    fn chunk(pty_id: &str, offset: u64, bytes: &[u8]) -> EventFrame {
+        EventFrame::Output {
+            pty_id: pty_id.to_string(),
+            offset,
+            data: codec::encode(bytes),
+        }
+    }
+
+    fn stream(receiver: broadcast::Receiver<EventFrame>, cursor: u64) -> PtyOutput {
+        PtyOutput {
+            pty_id: "p-1".to_string(),
+            cursor,
+            exited: false,
+            exit_status: None,
+            events: receiver,
+            next_offset: cursor,
+            pending: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn skips_bytes_the_snapshot_already_covers() {
+        let (sender, receiver) = broadcast::channel(16);
+        let mut output = stream(receiver, 5);
+        sender.send(chunk("p-1", 0, b"abcde")).expect("stale chunk");
+        sender.send(chunk("p-1", 5, b"fg")).expect("fresh chunk");
+
+        match output.next().await {
+            Some(EventFrame::Output { offset, data, .. }) => {
+                assert_eq!(offset, 5);
+                assert_eq!(codec::decode(&data).expect("decode"), b"fg");
+            }
+            other => panic!("expected output, got {other:?}"),
+        }
+        assert_eq!(output.next_offset(), 7);
+    }
+
+    #[tokio::test]
+    async fn trims_a_chunk_that_straddles_the_snapshot_end() {
+        let (sender, receiver) = broadcast::channel(16);
+        let mut output = stream(receiver, 3);
+        sender.send(chunk("p-1", 0, b"abcde")).expect("chunk");
+
+        match output.next().await {
+            Some(EventFrame::Output { offset, data, .. }) => {
+                assert_eq!(offset, 3);
+                assert_eq!(codec::decode(&data).expect("decode"), b"de");
+            }
+            other => panic!("expected output, got {other:?}"),
+        }
+        assert_eq!(output.next_offset(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_lag_is_reported_as_a_gap() {
+        let (sender, receiver) = broadcast::channel(2);
+        let mut output = stream(receiver, 0);
+        for index in 0..5u64 {
+            sender.send(chunk("p-1", index, b"x")).expect("chunk");
+        }
+        match output.next().await {
+            Some(EventFrame::Gap {
+                skipped, cursor, ..
+            }) => {
+                assert!(skipped > 0, "lag must report how much was skipped");
+                assert_eq!(cursor, 0);
+            }
+            other => panic!("expected a gap, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_jump_in_offsets_reports_a_gap_then_the_chunk() {
+        let (sender, receiver) = broadcast::channel(16);
+        let mut output = stream(receiver, 0);
+        sender.send(chunk("p-1", 10, b"xy")).expect("chunk");
+
+        match output.next().await {
+            Some(EventFrame::Gap { cursor, .. }) => assert_eq!(cursor, 0),
+            other => panic!("expected a gap, got {other:?}"),
+        }
+        match output.next().await {
+            Some(EventFrame::Output { offset, data, .. }) => {
+                assert_eq!(offset, 10);
+                assert_eq!(codec::decode(&data).expect("decode"), b"xy");
+            }
+            other => panic!("expected the held-back chunk, got {other:?}"),
+        }
+        assert_eq!(output.next_offset(), 12);
+    }
+
+    #[tokio::test]
+    async fn events_for_other_ptys_are_ignored() {
+        let (sender, receiver) = broadcast::channel(16);
+        let mut output = stream(receiver, 0);
+        sender.send(chunk("p-2", 0, b"no")).expect("other pty");
+        sender.send(chunk("p-1", 0, b"yes")).expect("this pty");
+        match output.next().await {
+            Some(EventFrame::Output { offset, data, .. }) => {
+                assert_eq!(offset, 0);
+                assert_eq!(codec::decode(&data).expect("decode"), b"yes");
+            }
+            other => panic!("expected output, got {other:?}"),
+        }
+    }
 }

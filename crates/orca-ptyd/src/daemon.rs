@@ -1,13 +1,13 @@
 //! The daemon: a unix socket, authentication, and the PTY table.
 //!
-//! [`run`] prepares the data directory, refuses to start when another daemon is
-//! live on the same socket, binds with mode 0600 and serves connections until
-//! SIGTERM/SIGINT. Each connection authenticates with `hello` and then drives
-//! the methods in [`crate::protocol`]; attached PTYs stream output events on the
-//! same socket.
+//! [`run`] prepares the data directory, takes the daemon lock, refuses to start
+//! when another daemon is live on the same socket, binds with mode 0600 and
+//! serves connections until SIGTERM/SIGINT. Each connection authenticates with
+//! `hello` and then drives the methods in [`crate::protocol`]; attached PTYs
+//! stream output events on the same socket.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -15,28 +15,39 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 
+use crate::frame::{self, Frame};
 use crate::protocol::{
     codes, Ack, AttachParams, AttachResult, CreateParams, CreateResult, ErrorBody, EventFrame,
     HelloParams, HelloResult, ListResult, PtyParams, RequestFrame, ResizeParams, ResponseFrame,
     SignalParams, SnapshotResult, WriteParams,
 };
 use crate::pty::{Pty, PtySpec};
-use crate::{codec, socket_path, token_path, DEFAULT_SCROLLBACK_BYTES, PROTOCOL_VERSION};
+use crate::{
+    codec, lock_path, socket_path, token_path, CLIENT_OUT_QUEUE, DEFAULT_SCROLLBACK_BYTES,
+    MAX_FRAME_AFTER_AUTH, MAX_FRAME_BEFORE_AUTH, PROTOCOL_VERSION,
+};
 
 /// How long a `reap` waits for a killed child before dropping the record.
 const REAP_WAIT: Duration = Duration::from_secs(2);
 
 /// How often `reap` re-checks the exit status.
 const REAP_POLL: Duration = Duration::from_millis(25);
+
+/// How long the connection writer may take to flush a final frame before it is
+/// aborted.
+const WRITER_FLUSH_WAIT: Duration = Duration::from_millis(250);
 
 /// How many random bytes the daemon token holds.
 const TOKEN_BYTES: usize = 32;
@@ -158,6 +169,10 @@ impl Daemon {
 /// Run the daemon until SIGTERM/SIGINT.
 pub async fn run(config: DaemonConfig) -> Result<()> {
     prepare_data_dir(&config.data_dir)?;
+    // The lock comes first: only its holder may create the token or replace a
+    // stale socket, so two daemons racing on one data directory cannot both
+    // remove the socket and bind, orphaning one of them.
+    let _lock = acquire_lock(&config.data_dir)?;
     let socket = config.socket_path();
     let token = load_or_create_token(&config.token_path())?;
 
@@ -217,30 +232,49 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
 /// Run one client connection until it closes.
 async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream) {
     let (read_half, write_half) = stream.into_split();
-    let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
-        let mut writer = tokio::io::BufWriter::new(write_half);
-        while let Some(line) = out_rx.recv().await {
-            if writer.write_all(line.as_bytes()).await.is_err()
-                || writer.write_all(b"\n").await.is_err()
-                || writer.flush().await.is_err()
-            {
-                break;
-            }
-        }
-    });
+    let (out, out_rx) = mpsc::channel::<String>(CLIENT_OUT_QUEUE);
+    let mut writer = tokio::spawn(write_frames(write_half, out_rx));
 
     let mut connection = Connection {
         authed: false,
         subscriptions: HashMap::new(),
         out,
     };
-    let mut lines = BufReader::new(read_half).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if line.trim().is_empty() {
+    let mut reader = BufReader::new(read_half);
+    loop {
+        // Before `hello` a client has nothing big to say, so the cap is small;
+        // after it, `write` frames carry base64 PTY input and need room.
+        let limit = if connection.authed {
+            MAX_FRAME_AFTER_AUTH
+        } else {
+            MAX_FRAME_BEFORE_AUTH
+        };
+        let line = match frame::read_frame(&mut reader, limit).await {
+            Ok(Frame::Line(line)) => line,
+            Ok(Frame::Eof) => break,
+            Ok(Frame::Oversized) => {
+                tracing::warn!(
+                    limit,
+                    "closing a connection that sent a frame over the size cap"
+                );
+                let error = ErrorBody::new(
+                    codes::BAD_REQUEST,
+                    format!("frame exceeds the {limit}-byte limit"),
+                );
+                reply(&connection.out, ResponseFrame::err(0, error));
+                break;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "connection read failed");
+                break;
+            }
+        };
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim();
+        if text.is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<RequestFrame>(&line) {
+        let response = match serde_json::from_str::<RequestFrame>(text) {
             Ok(request) => {
                 let id = request.id;
                 match dispatch(&daemon, &mut connection, &request).await {
@@ -253,27 +287,63 @@ async fn serve_connection(daemon: Arc<Daemon>, stream: UnixStream) {
                 ErrorBody::new(codes::BAD_REQUEST, format!("invalid request: {error}")),
             ),
         };
-        match serde_json::to_string(&response) {
-            Ok(line) => {
-                if connection.out.send(line).is_err() {
-                    break;
-                }
-            }
-            Err(error) => tracing::error!(%error, "could not serialise response"),
+        if !reply(&connection.out, response) {
+            tracing::warn!("client is not reading its replies; closing");
+            break;
         }
     }
 
+    // Stop the subscriptions and close the queue, then give the writer a moment
+    // to flush what is queued (an oversized frame's `bad_request`, say).
     for (_, subscription) in connection.subscriptions.drain() {
         subscription.abort();
     }
-    writer.abort();
+    drop(connection);
+    if tokio::time::timeout(WRITER_FLUSH_WAIT, &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
+}
+
+/// Queue a response frame. Returns false when the queue is full (a client that
+/// does not read) or the writer is gone.
+fn reply(out: &mpsc::Sender<String>, response: ResponseFrame) -> bool {
+    match serde_json::to_string(&response) {
+        Ok(line) => match out.try_send(line) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Closed(_)) => false,
+        },
+        Err(error) => {
+            tracing::error!(%error, "could not serialise response");
+            true
+        }
+    }
+}
+
+/// Write queued frames until the queue closes.
+async fn write_frames(
+    write_half: tokio::net::unix::OwnedWriteHalf,
+    mut out_rx: mpsc::Receiver<String>,
+) {
+    let mut writer = tokio::io::BufWriter::new(write_half);
+    while let Some(line) = out_rx.recv().await {
+        if writer.write_all(line.as_bytes()).await.is_err()
+            || writer.write_all(b"\n").await.is_err()
+            || writer.flush().await.is_err()
+        {
+            break;
+        }
+    }
 }
 
 /// Per-connection state.
 struct Connection {
     authed: bool,
     subscriptions: HashMap<String, JoinHandle<()>>,
-    out: mpsc::UnboundedSender<String>,
+    out: mpsc::Sender<String>,
 }
 
 async fn dispatch(
@@ -348,7 +418,14 @@ async fn dispatch(
             }
             let data = codec::decode(&params.data)
                 .map_err(|error| ErrorBody::new(codes::BAD_REQUEST, error.to_string()))?;
-            pty.write(&data)
+            // The master is non-blocking but may still wait briefly for room;
+            // keep that wait off the tokio workers.
+            let pty = Arc::clone(&pty);
+            tokio::task::spawn_blocking(move || pty.write(&data))
+                .await
+                .map_err(|error| {
+                    ErrorBody::new(codes::INTERNAL, format!("PTY write task failed: {error}"))
+                })?
                 .map_err(|error| ErrorBody::new(codes::INTERNAL, error.to_string()))?;
             to_value(Ack { ok: true })
         }
@@ -443,22 +520,35 @@ fn attach(
     let subscribed_id = pty.id().to_string();
     let task = tokio::spawn(async move {
         let mut receiver = receiver;
+        // Byte offset the consumer has been sent up to, for `gap` markers.
+        let mut delivered = cursor;
         loop {
             let event = match receiver.recv().await {
                 Ok(event) => event,
                 Err(RecvError::Lagged(skipped)) => {
                     tracing::debug!(pty = %subscribed_id, skipped, "output events lagged");
+                    let gap = EventFrame::Gap {
+                        pty_id: subscribed_id.clone(),
+                        skipped,
+                        cursor: delivered,
+                    };
+                    if !forward(&out, &gap, &subscribed_id) {
+                        break;
+                    }
                     continue;
                 }
                 Err(RecvError::Closed) => break,
             };
             let belongs = match &event {
-                EventFrame::Output { pty_id, .. } | EventFrame::Exit { pty_id, .. } => {
-                    *pty_id == subscribed_id
-                }
+                EventFrame::Output { pty_id, .. }
+                | EventFrame::Exit { pty_id, .. }
+                | EventFrame::Gap { pty_id, .. } => *pty_id == subscribed_id,
             };
             if !belongs {
                 continue;
+            }
+            if let EventFrame::Output { offset, data, .. } = &event {
+                delivered = offset.saturating_add(codec::decoded_len(data) as u64);
             }
             let line = match serde_json::to_string(&event) {
                 Ok(line) => line,
@@ -467,8 +557,28 @@ fn attach(
                     break;
                 }
             };
-            if out.send(line).is_err() {
-                break;
+            match out.try_send(line) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    // The client is too slow to keep up. Drop this subscription
+                    // rather than buffer without bound; once the queue drains,
+                    // tell the client where continuity broke so it can
+                    // re-attach and take a fresh snapshot.
+                    tracing::warn!(
+                        pty = %subscribed_id,
+                        "client output queue full; dropping the subscription"
+                    );
+                    let gap = EventFrame::Gap {
+                        pty_id: subscribed_id.clone(),
+                        skipped: 0,
+                        cursor: delivered,
+                    };
+                    if let Ok(line) = serde_json::to_string(&gap) {
+                        let _ = out.send(line).await;
+                    }
+                    break;
+                }
+                Err(TrySendError::Closed(_)) => break,
             }
         }
     });
@@ -476,6 +586,25 @@ fn attach(
         previous.abort();
     }
     to_value(result)
+}
+
+/// Send one event frame, reporting whether the queue accepted it.
+fn forward(out: &mpsc::Sender<String>, event: &EventFrame, pty_id: &str) -> bool {
+    let line = match serde_json::to_string(event) {
+        Ok(line) => line,
+        Err(error) => {
+            tracing::error!(%error, pty = %pty_id, "could not serialise output event");
+            return false;
+        }
+    };
+    match out.try_send(line) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!(pty = %pty_id, "client output queue full; dropping the subscription");
+            false
+        }
+        Err(TrySendError::Closed(_)) => false,
+    }
 }
 
 async fn reap(daemon: &Arc<Daemon>, params: &Value) -> Result<Value, ErrorBody> {
@@ -513,6 +642,33 @@ fn prepare_data_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
         .with_context(|| format!("restrict {}", dir.display()))
+}
+
+/// Take the daemon's exclusive lock on `<data_dir>/orca-ptyd.lock`.
+///
+/// The lock is held for the daemon's lifetime. A second daemon on the same data
+/// directory fails here with a clear "already running" error before it can
+/// touch the token file or replace the socket.
+fn acquire_lock(dir: &Path) -> Result<Flock<File>> {
+    let path = lock_path(dir);
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open lock file {}", path.display()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restrict {}", path.display()))?;
+    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => Ok(lock),
+        Err((_file, Errno::EWOULDBLOCK)) => bail!(
+            "another orca-ptyd is already running for {} (lock {})",
+            dir.display(),
+            path.display()
+        ),
+        Err((_file, error)) => Err(error).with_context(|| format!("lock {}", path.display())),
+    }
 }
 
 /// Load the token, creating it with mode 0600 on first use.

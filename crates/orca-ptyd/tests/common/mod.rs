@@ -186,6 +186,11 @@ pub async fn read_stream_until(
             Ok(Some(EventFrame::Exit { status, .. })) => {
                 bail!("PTY exited before output arrived: {status:?}");
             }
+            Ok(Some(EventFrame::Gap {
+                skipped, cursor, ..
+            })) => {
+                bail!("output stream lost bytes before {needle:?}: skipped {skipped} chunks at offset {cursor}");
+            }
             Ok(None) => bail!("output stream closed"),
             Err(_) => bail!(
                 "timed out waiting for {:?}; saw {:?}",

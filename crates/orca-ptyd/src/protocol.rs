@@ -98,13 +98,26 @@ pub enum EventFrame {
     },
     /// The PTY's child process exited.
     Exit { pty_id: String, status: ExitStatus },
+    /// Output continuity broke: some chunks were dropped before delivery.
+    ///
+    /// `skipped` is the number of output chunks lost when it is known (0 when
+    /// the whole subscription was dropped), and `cursor` is the PTY byte offset
+    /// the consumer should treat as the end of what it has rendered. A client
+    /// that needs the missing bytes must take a fresh `snapshot`/`attach`.
+    Gap {
+        pty_id: String,
+        skipped: u64,
+        cursor: u64,
+    },
 }
 
 impl EventFrame {
     /// The PTY the event belongs to.
     pub fn pty_id(&self) -> &str {
         match self {
-            Self::Output { pty_id, .. } | Self::Exit { pty_id, .. } => pty_id,
+            Self::Output { pty_id, .. } | Self::Exit { pty_id, .. } | Self::Gap { pty_id, .. } => {
+                pty_id
+            }
         }
     }
 }
@@ -327,6 +340,19 @@ mod tests {
         let line = serde_json::to_string(&event).expect("serialise event");
         assert!(line.contains("\"event\":\"output\""));
         let decoded: EventFrame = serde_json::from_str(&line).expect("parse event");
+        assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn gap_events_round_trip() {
+        let event = EventFrame::Gap {
+            pty_id: "p-1".into(),
+            skipped: 3,
+            cursor: 96,
+        };
+        let line = serde_json::to_string(&event).expect("serialise gap");
+        assert!(line.contains("\"event\":\"gap\""));
+        let decoded: EventFrame = serde_json::from_str(&line).expect("parse gap");
         assert_eq!(decoded, event);
     }
 

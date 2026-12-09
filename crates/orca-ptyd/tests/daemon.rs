@@ -2,15 +2,18 @@
 
 mod common;
 
-use std::process::{Child, Command};
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use common::{
     create, raw_exchange, read_stream_until, snapshot_text, wait_for_exit, wait_for_output, Daemon,
 };
-use orca_ptyd::{Client, CreateParams};
+use orca_ptyd::{socket_path, Client, CreateParams};
 use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 
 /// Bash with no user startup files, as the agents would run it.
 fn bash() -> Vec<String> {
@@ -216,7 +219,7 @@ async fn a_second_daemon_refuses_the_same_socket() -> Result<()> {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("already listening"),
+        stderr.contains("already running"),
         "unexpected stderr: {stderr}"
     );
     // The first daemon is unharmed.
@@ -367,5 +370,193 @@ async fn connect_or_spawn_reattaches_instead_of_spawning_again() -> Result<()> {
         .output()
         .context("run competing daemon")?;
     assert!(!output.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_frame_before_auth_is_dropped() -> Result<()> {
+    let daemon = Daemon::start().await?;
+    let stream = UnixStream::connect(socket_path(daemon.data_dir())).await?;
+    let (read_half, mut write_half) = stream.into_split();
+
+    // Ten times the pre-auth cap, with no newline: the daemon must not buffer
+    // this line at all.
+    let junk = vec![b'a'; 10 * orca_ptyd::MAX_FRAME_BEFORE_AUTH];
+    let _ = tokio::time::timeout(Duration::from_secs(5), write_half.write_all(&junk)).await;
+    let _ = write_half.flush().await;
+
+    // Either a final `bad_request` and then EOF, or just EOF/reset.
+    let mut lines = BufReader::new(read_half).lines();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                let reply: serde_json::Value = serde_json::from_str(&line)?;
+                assert_eq!(reply["error"]["code"], "bad_request");
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => break,
+            Err(_) => bail!("the daemon kept the oversized connection open"),
+        }
+    }
+
+    // The daemon survived and still serves a normal client.
+    let client = daemon.client().await?;
+    assert!(client.list().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn children_see_only_their_own_standard_fds() -> Result<()> {
+    let mut daemon = Daemon::start().await?;
+    let client = daemon.client().await?;
+
+    // The first PTY stays open while the second child runs, so any leaked
+    // master/slave fd from the first would show up in the second's table.
+    let first = create(
+        &mut daemon,
+        &client,
+        CreateParams::new(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 10".to_string(),
+        ]),
+    )
+    .await?;
+    let second = create(
+        &mut daemon,
+        &client,
+        CreateParams::new(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "ls -1 /proc/self/fd; echo FDS-DONE; sleep 10".to_string(),
+        ]),
+    )
+    .await?;
+
+    let text =
+        wait_for_output(&client, &second.pty_id, "FDS-DONE", Duration::from_secs(10)).await?;
+    let fds: Vec<u32> = text
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect();
+    // 0, 1 and 2 are the terminal; the highest extra fd is `ls`'s own handle on
+    // /proc/self/fd. Anything else means a daemon fd leaked through `exec`.
+    assert!(
+        fds.contains(&0) && fds.contains(&1) && fds.contains(&2),
+        "missing standard fds in {fds:?}"
+    );
+    assert!(
+        fds.iter().all(|fd| *fd <= 3),
+        "a child inherited extra fds: {fds:?} (output {text:?})"
+    );
+
+    let listed = client.list().await?;
+    assert!(listed
+        .iter()
+        .any(|pty| pty.pty_id == first.pty_id && !pty.exited));
+
+    // The daemon itself must not keep the slave side open: that would stop the
+    // master from seeing EIO when the child exits. Its master fds point at
+    // /dev/ptmx, its slaves at /dev/pts/N.
+    let mut slaves = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{}/fd", daemon.pid()))? {
+        let link = std::fs::read_link(entry?.path())?;
+        if link.to_string_lossy().starts_with("/dev/pts/") {
+            slaves.push(link);
+        }
+    }
+    assert!(
+        slaves.is_empty(),
+        "the daemon kept PTY slaves open: {slaves:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn racing_daemons_on_a_stale_socket_leave_exactly_one() -> Result<()> {
+    let dir = tempfile::TempDir::new()?;
+    let socket = socket_path(dir.path());
+    // A daemon that crashed left its socket file behind.
+    drop(UnixListener::bind(&socket)?);
+    assert!(socket.exists(), "expected a stale socket file");
+
+    let binary = env!("CARGO_BIN_EXE_orca-ptyd");
+    let mut first = Command::new(binary)
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start the first daemon")?;
+    let mut second = Command::new(binary)
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start the second daemon")?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (exited, status) = loop {
+        if let Some(status) = first.try_wait()? {
+            break (true, status);
+        }
+        if let Some(status) = second.try_wait()? {
+            break (false, status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("neither daemon exited; the lock did not arbitrate");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let (loser, winner_pid) = if exited {
+        (&mut first, second.id())
+    } else {
+        (&mut second, first.id())
+    };
+    assert!(!status.success(), "the losing daemon must exit non-zero");
+    let mut stderr = String::new();
+    if let Some(mut pipe) = loser.stderr.take() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+    assert!(
+        stderr.contains("already running"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // The winner answers, and it is the only daemon on the data directory.
+    let client = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match Client::connect(dir.path()).await {
+                Ok(client) => break client,
+                Err(error) if tokio::time::Instant::now() >= deadline => {
+                    return Err(error).context("the winning daemon never answered");
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
+    };
+    assert_eq!(client.daemon_pid(), winner_pid);
+    let daemon = Daemon::adopt(dir, winner_pid);
+    assert!(client.list().await?.is_empty());
+    drop(daemon);
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_reports_a_program_that_does_not_exist() -> Result<()> {
+    let daemon = Daemon::start().await?;
+    let client = daemon.client().await?;
+    let error = client
+        .create(CreateParams::new(vec![
+            "orca-ptyd-no-such-program".to_string()
+        ]))
+        .await
+        .expect_err("spawning a missing program must fail");
+    assert!(
+        error.to_string().contains("bad_request"),
+        "unexpected error: {error}"
+    );
+    assert!(client.list().await?.is_empty());
     Ok(())
 }
