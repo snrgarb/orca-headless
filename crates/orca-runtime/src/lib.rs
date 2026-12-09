@@ -4,6 +4,8 @@
 //! the `status.get` handshake. Method families live in `handlers/` and are added
 //! ticket by ticket.
 
+pub mod agent_hooks;
+pub mod agent_launch;
 pub mod auth;
 pub mod config;
 pub mod frame;

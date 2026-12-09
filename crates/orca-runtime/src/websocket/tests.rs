@@ -39,6 +39,7 @@ fn registry() -> Registry {
         app_version: orca_proto::APP_VERSION.into(),
         capabilities: Vec::new(),
         workspaces_dir: data_dir.join("workspaces"),
+        hooks: crate::agent_hooks::AgentHooks::detached(),
         data_dir,
     })
 }

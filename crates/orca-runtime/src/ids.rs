@@ -36,6 +36,16 @@ pub fn pane_key() -> Result<String> {
     Ok(format!("pane-{}", random_hex(12)?))
 }
 
+/// A fresh orca agent session id: `agent_` plus 16 random bytes as hex.
+pub fn agent_session_id() -> Result<String> {
+    Ok(format!("agent_{}", random_hex(16)?))
+}
+
+/// A per-session hook token: 32 random bytes as hex, compared in constant time.
+pub fn hook_token() -> Result<String> {
+    random_hex(32)
+}
+
 fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
     getrandom::fill(&mut buffer).context("gather entropy for the runtime identity")?;
@@ -64,6 +74,8 @@ mod tests {
         assert!(handle[5..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(handle, terminal_handle()?);
         assert!(pane_key()?.starts_with("pane-"));
+        assert!(agent_session_id()?.starts_with("agent_"));
+        assert_eq!(hook_token()?.len(), 64);
         Ok(())
     }
 

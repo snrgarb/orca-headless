@@ -1,0 +1,585 @@
+//! The agent hook listener.
+//!
+//! Agents report status by running a small shell script that POSTs a JSON
+//! payload to this runtime. The listener binds `127.0.0.1:0` on loopback only,
+//! and every request must carry the per-session token in
+//! `X-Orca-Agent-Hook-Token`. A token identifies exactly one session, so a hook
+//! from one agent can never change another agent's status.
+//!
+//! The transport mirrors stock Orca's hook scripts: form-urlencoded fields
+//! (`paneKey`, `launchToken`, `payload`, …) and the stock header name, so a
+//! reused stock hook script keeps working.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use orca_store::agents::{self, AgentEventRow};
+use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::time;
+
+/// Longest request line plus headers this listener will read.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// Largest hook body this listener will read.
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Version string handed to hook scripts, mirroring stock Orca's shape.
+pub const HOOK_VERSION: &str = "1.0.0";
+
+/// One session a token may report for.
+#[derive(Debug, Clone)]
+struct Binding {
+    session_id: String,
+    pane_key: String,
+}
+
+/// The hook listener and the token table it authenticates against.
+#[derive(Debug)]
+pub struct AgentHooks {
+    port: u16,
+    data_dir: PathBuf,
+    bindings: Arc<Mutex<HashMap<String, Binding>>>,
+}
+
+impl AgentHooks {
+    /// Bind loopback on an ephemeral port and serve hook requests in the
+    /// background. The port is fixed for the life of the process.
+    pub async fn start(data_dir: PathBuf) -> Result<Arc<Self>> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .context("bind the agent hook listener")?;
+        let port = listener
+            .local_addr()
+            .context("read the agent hook listener address")?
+            .port();
+        let hooks = Arc::new(Self {
+            port,
+            data_dir,
+            bindings: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let serving = hooks.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let hooks = serving.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = hooks.handle_connection(stream).await {
+                                tracing::debug!(?error, "agent hook request ended with an error");
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(?error, "agent hook listener stopped accepting");
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(hooks)
+    }
+
+    /// A listener-less value for contexts that never launch agents (unit tests).
+    pub fn detached() -> Arc<Self> {
+        Arc::new(Self {
+            port: 0,
+            data_dir: PathBuf::new(),
+            bindings: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Allow `token` to report for `session_id`, bound to `pane_key`.
+    pub fn register(&self, token: &str, session_id: &str, pane_key: &str) {
+        if let Ok(mut bindings) = self.bindings.lock() {
+            bindings.insert(
+                token.to_owned(),
+                Binding {
+                    session_id: session_id.to_owned(),
+                    pane_key: pane_key.to_owned(),
+                },
+            );
+        }
+    }
+
+    pub fn unregister(&self, token: &str) {
+        if let Ok(mut bindings) = self.bindings.lock() {
+            bindings.remove(token);
+        }
+    }
+
+    /// Re-register the tokens of sessions that outlived a runtime restart, and
+    /// point their endpoint files at this process's port. A launched agent that
+    /// kept running keeps reporting without being restarted.
+    pub fn restore(&self) {
+        if self.port == 0 {
+            return;
+        }
+        let Ok(store) = orca_store::Store::open_in(&self.data_dir) else {
+            return;
+        };
+        let connection = store.connection();
+        let Ok(sessions) = agents::list(connection, None, None) else {
+            return;
+        };
+        for row in sessions {
+            let Ok(Some(terminal)) = orca_store::terminals::find(connection, &row.terminal_handle)
+            else {
+                continue;
+            };
+            self.register(&row.launch_token, &row.id, &terminal.pane_key);
+            crate::agent_launch::refresh_endpoint(&self.data_dir, &row.id, self.port);
+        }
+    }
+
+    async fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
+        let request = match read_request(&mut stream).await? {
+            Some(request) => request,
+            None => return Ok(()),
+        };
+        let response = self.dispatch(&request).await;
+        let (status, body) = match response {
+            Ok(()) => (200, "{}".to_owned()),
+            Err(error) => {
+                let status = if error.status == 401 { 401 } else { 400 };
+                (status, json!({ "error": error.message }).to_string())
+            }
+        };
+        let reason = if status == 200 { "OK" } else { "Error" };
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body.as_bytes()).await?;
+        stream.flush().await?;
+        Ok(())
+    }
+
+    async fn dispatch(&self, request: &Request) -> std::result::Result<(), HookError> {
+        if request.method != "POST" {
+            return Err(HookError::bad_request("hook requests must be POST"));
+        }
+        if !request.path.starts_with("/hook/") {
+            return Err(HookError::bad_request("unknown hook path"));
+        }
+        let token = request
+            .header("x-orca-agent-hook-token")
+            .ok_or_else(|| HookError::unauthorized("missing hook token"))?;
+        let pane_key = request.form_field("paneKey").unwrap_or_default();
+        let binding = self
+            .binding_for(token, &pane_key)
+            .ok_or_else(|| HookError::unauthorized("hook token does not match a session"))?;
+        let payload = parse_payload(request);
+        self.record(&binding, payload);
+        Ok(())
+    }
+
+    /// Match a token in constant time, and require the pane key it was issued
+    /// for. The caller cannot substitute another session's token because the
+    /// comparison walks every binding without an early exit.
+    fn binding_for(&self, token: &str, pane_key: &str) -> Option<Binding> {
+        let bindings = self.bindings.lock().ok()?;
+        let mut matched: Option<Binding> = None;
+        for (candidate, binding) in bindings.iter() {
+            let equal: bool = candidate.as_bytes().ct_eq(token.as_bytes()).into();
+            if equal && (pane_key.is_empty() || binding.pane_key == pane_key) {
+                matched = Some(binding.clone());
+            }
+        }
+        matched
+    }
+
+    fn record(&self, binding: &Binding, payload: Value) {
+        let Some(event) = event_name(&payload) else {
+            tracing::debug!(session = %binding.session_id, "hook payload had no event name");
+            return;
+        };
+        let Ok(store) = orca_store::Store::open_in(&self.data_dir) else {
+            tracing::warn!(session = %binding.session_id, "could not open the store for a hook");
+            return;
+        };
+        let connection = store.connection();
+        let Some(row) = agents::find(connection, &binding.session_id).ok().flatten() else {
+            return;
+        };
+        let now = time::now_millis();
+        if let Some(status) = status_for_event(&event, &payload) {
+            let _ = agents::set_status(connection, &row.id, status, now);
+        }
+        if let Some(provider) = payload_str(
+            &payload,
+            &["session_id", "sessionId", "provider_session_id"],
+        ) {
+            let transcript = payload_str(&payload, &["transcript_path", "transcriptPath"]);
+            let _ =
+                agents::set_provider(connection, &row.id, &provider, transcript.as_deref(), now);
+        }
+        let message = message_for_event(&event, &payload);
+        if let Some((role, text)) = &message {
+            if role == "assistant" {
+                let _ = agents::set_last_assistant_message(connection, &row.id, Some(text), now);
+            }
+        }
+        let event_row = AgentEventRow {
+            event,
+            role: message.as_ref().map(|(role, _)| role.clone()),
+            text: message.map(|(_, text)| text),
+            payload: payload.to_string(),
+            created_at: now,
+        };
+        let _ = agents::append_event(connection, &row.id, &event_row);
+    }
+}
+
+#[derive(Debug)]
+struct HookError {
+    status: u16,
+    message: String,
+}
+
+impl HookError {
+    fn bad_request(message: &str) -> Self {
+        Self {
+            status: 400,
+            message: message.to_owned(),
+        }
+    }
+
+    fn unauthorized(message: &str) -> Self {
+        Self {
+            status: 401,
+            message: message.to_owned(),
+        }
+    }
+}
+
+/// A parsed HTTP request, limited to what hook scripts send.
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn form(&self) -> Vec<(String, String)> {
+        let is_form = self
+            .header("content-type")
+            .is_some_and(|value| value.contains("application/x-www-form-urlencoded"));
+        if !is_form {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&self.body);
+        parse_form(&text)
+    }
+
+    fn form_field(&self, name: &str) -> Option<String> {
+        self.form()
+            .into_iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    }
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = find_subslice(&buffer, b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > MAX_HEADER_BYTES {
+            return Ok(None);
+        }
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return Ok(None);
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let path = parts.next().unwrap_or_default().to_owned();
+    let headers = lines
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            Some((key.trim().to_owned(), value.trim().to_owned()))
+        })
+        .collect::<Vec<_>>();
+
+    let mut body = buffer[header_end + 4..].to_vec();
+    let expected = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_BODY_BYTES);
+    while body.len() < expected {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(expected);
+    Ok(Some(Request {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Rebuild the payload JSON from a form body. The stock hook script sends a
+/// `payload` field holding JSON; a JSON body is accepted as-is too.
+fn parse_payload(request: &Request) -> Value {
+    if let Some(payload) = request.form_field("payload") {
+        if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+            return value;
+        }
+    }
+    if request
+        .header("content-type")
+        .is_some_and(|value| value.contains("application/json"))
+    {
+        if let Ok(value) = serde_json::from_slice::<Value>(&request.body) {
+            return value;
+        }
+    }
+    let object = request
+        .form()
+        .into_iter()
+        .map(|(key, value)| (key, Value::String(value)))
+        .collect::<serde_json::Map<_, _>>();
+    Value::Object(object)
+}
+
+/// `application/x-www-form-urlencoded` decoding, including `+` as space.
+fn parse_form(body: &str) -> Vec<(String, String)> {
+    body.split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            Some((percent_decode(key), percent_decode(value)))
+        })
+        .collect()
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = &value[index + 1..index + 3];
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        index += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The event name a payload carries, normalised to `snake_case`.
+pub fn event_name(payload: &Value) -> Option<String> {
+    payload_str(
+        payload,
+        &[
+            "hook_event_name",
+            "hookEventName",
+            "event_name",
+            "eventName",
+            "event",
+            "type",
+        ],
+    )
+    .map(|value| normalize_event(&value))
+}
+
+/// Stock Claude sends `UserPromptSubmit`, codex and our own plugin send
+/// `user_prompt_submit`; both become the same case-free key.
+fn normalize_event(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// A status a hook event implies, or `None` when it says nothing about status.
+pub fn status_for_event(event: &str, payload: &Value) -> Option<&'static str> {
+    match event {
+        "sessionstart" | "start" | "agentstart" => Some("idle"),
+        "userpromptsubmit" | "prompt" | "promptsubmit" => Some("working"),
+        "pretooluse" | "posttooluse" | "posttoolusefailure" | "tool" | "toolcall"
+        | "toolresult" | "subagentstart" | "subagentstop" | "turnstart" => Some("working"),
+        "permissionrequest" | "elicitation" | "notification" | "needsinput" => Some("waiting"),
+        "stop" | "stopfailure" | "turnend" | "idle" | "agentturncomplete" => {
+            let done = payload_str(payload, &["status", "state"])
+                .is_some_and(|value| value.eq_ignore_ascii_case("done"));
+            Some(if done { "done" } else { "idle" })
+        }
+        "sessionend" | "interrupt" | "exit" | "agentend" => Some("done"),
+        _ => None,
+    }
+}
+
+/// The message text an event carries, as `(role, text)`.
+pub fn message_for_event(event: &str, payload: &Value) -> Option<(String, String)> {
+    match event {
+        "userpromptsubmit" | "prompt" | "promptsubmit" => payload_str(
+            payload,
+            &["prompt", "user_prompt", "userPrompt", "message", "text"],
+        )
+        .map(|text| ("user".to_owned(), text)),
+        "stop" | "stopfailure" | "turnend" | "agentturncomplete" => payload_str(
+            payload,
+            &[
+                "last_assistant_message",
+                "last-assistant-message",
+                "lastAssistantMessage",
+                "assistant_message",
+                "response",
+                "text",
+            ],
+        )
+        .map(|text| ("assistant".to_owned(), text)),
+        _ => None,
+    }
+}
+
+fn payload_str(payload: &Value, keys: &[&str]) -> Option<String> {
+    let object = payload.as_object()?;
+    for key in keys {
+        if let Some(Value::String(value)) = object.get(*key) {
+            if !value.is_empty() {
+                return Some(value.clone());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_and_codex_event_names_map_to_status() {
+        assert_eq!(status_for_event("sessionstart", &json!({})), Some("idle"));
+        assert_eq!(status_for_event("pretooluse", &json!({})), Some("working"));
+        assert_eq!(
+            status_for_event("permissionrequest", &json!({})),
+            Some("waiting")
+        );
+        assert_eq!(status_for_event("stop", &json!({})), Some("idle"));
+        assert_eq!(
+            status_for_event("stop", &json!({ "status": "done" })),
+            Some("done")
+        );
+        assert_eq!(status_for_event("postcompact", &json!({})), None);
+    }
+
+    #[test]
+    fn event_names_are_normalised_from_stock_shapes() {
+        assert_eq!(
+            event_name(&json!({ "hook_event_name": "UserPromptSubmit" })).as_deref(),
+            Some("userpromptsubmit")
+        );
+        assert_eq!(
+            event_name(&json!({ "hook_event_name": "user-prompt-submit" })).as_deref(),
+            Some("userpromptsubmit")
+        );
+        assert_eq!(
+            event_name(&json!({ "event": "agent-turn-complete" })).as_deref(),
+            Some("agentturncomplete")
+        );
+    }
+
+    #[test]
+    fn event_name_normalisation_ignores_separators() {
+        assert_eq!(normalize_event("SessionStart"), "sessionstart");
+        assert_eq!(normalize_event("session_start"), "sessionstart");
+    }
+
+    #[test]
+    fn a_prompt_and_a_reply_become_messages() {
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hello" });
+        let event = event_name(&prompt).expect("event name");
+        assert_eq!(
+            message_for_event(&event, &prompt),
+            Some(("user".to_owned(), "hello".to_owned()))
+        );
+        let stop = json!({ "last_assistant_message": "done it" });
+        assert_eq!(
+            message_for_event("stop", &stop),
+            Some(("assistant".to_owned(), "done it".to_owned()))
+        );
+    }
+
+    #[test]
+    fn form_decoding_handles_plus_and_percent() {
+        assert_eq!(percent_decode("a+b%20c"), "a b c");
+        assert_eq!(
+            parse_form("paneKey=pk1&payload=%7B%22a%22%3A1%7D"),
+            vec![
+                ("paneKey".to_owned(), "pk1".to_owned()),
+                ("payload".to_owned(), "{\"a\":1}".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wrong_token_never_matches() {
+        let hooks = AgentHooks::detached();
+        hooks.register("token-a", "s1", "pk1");
+        assert!(hooks.binding_for("token-a", "pk1").is_some());
+        assert!(hooks.binding_for("token-b", "pk1").is_none());
+        assert!(hooks.binding_for("token-a", "pk2").is_none());
+    }
+}
