@@ -16,6 +16,11 @@ pub fn now_millis() -> i64 {
         .saturating_add(i64::from(millis))
 }
 
+/// Format an epoch-millisecond instant as `2026-12-09T02:01:03.123Z`.
+pub fn iso8601_from_millis(millis: i64) -> String {
+    format_iso8601(millis.div_euclid(1_000), millis.rem_euclid(1_000) as u32)
+}
+
 fn now_parts() -> (i64, u32) {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => (duration.as_secs() as i64, duration.subsec_millis()),

@@ -73,7 +73,7 @@ pub fn register(registry: &mut Registry, context: &HandlerContext) {
 /// Read paths (`list`, `show`, `resolve*`, `severedStatus`) must never spawn a
 /// daemon: doing so would turn a status command into a lifecycle event and
 /// hide that the old daemon is gone.
-async fn connect(context: &HandlerContext) -> Result<Client, RpcError> {
+pub(crate) async fn connect(context: &HandlerContext) -> Result<Client, RpcError> {
     Client::connect(&context.data_dir)
         .await
         .map_err(|error| pty_unavailable(&error))
@@ -1942,6 +1942,114 @@ async fn resolve_pane(context: HandlerContext, params: Option<Value>) -> Result<
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Helpers for the orchestration family
+// ---------------------------------------------------------------------------
+
+/// Write raw bytes to a managed terminal. Returns false when the terminal is
+/// gone, so the caller can report an honest delivery state.
+pub(crate) async fn write_to_handle(
+    context: &HandlerContext,
+    handle: &str,
+    payload: &[u8],
+) -> Result<bool, RpcError> {
+    let row = {
+        let store = open_store(context)?;
+        match terminals::find(store.connection(), handle).map_err(selectors::store_error)? {
+            Some(row) => row,
+            None => return Ok(false),
+        }
+    };
+    let Some(pty_id) = row.pty_id.as_deref() else {
+        return Ok(false);
+    };
+    let daemon = connect(context).await?;
+    match daemon.write(pty_id, payload).await {
+        Ok(()) => Ok(true),
+        Err(error) if pty_is_missing(&error) || is_pty_exited(&error) => Ok(false),
+        Err(error) => Err(pty_error(error)),
+    }
+}
+
+/// Inject a prompt the way an agent TUI expects it: bracketed paste, then a
+/// separate Enter. A plain newline inside the paste would submit early.
+pub(crate) async fn send_agent_prompt(
+    context: &HandlerContext,
+    handle: &str,
+    text: &str,
+) -> Result<bool, RpcError> {
+    let mut payload = Vec::with_capacity(text.len() + 14);
+    payload.extend_from_slice(b"\x1b[200~");
+    payload.extend_from_slice(text.as_bytes());
+    payload.extend_from_slice(b"\x1b[201~");
+    payload.push(b'\r');
+    write_to_handle(context, handle, &payload).await
+}
+
+/// Wait until a terminal is idle (agent hooks first, output quiescence after).
+pub(crate) async fn wait_idle(
+    context: &HandlerContext,
+    handle: &str,
+    timeout: Duration,
+) -> Result<bool, RpcError> {
+    let row = {
+        let store = open_store(context)?;
+        find_terminal(store.connection(), handle)?
+    };
+    let quiescence = DEFAULT_QUIESCENCE.min(timeout);
+    match wait_for_idle(context, &row, timeout, quiescence).await? {
+        WaitOutcome::TimedOut => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+/// The newest terminal output, lossily decoded, clipped to `limit` bytes.
+pub(crate) async fn read_tail(
+    context: &HandlerContext,
+    handle: &str,
+    limit: usize,
+) -> Result<Option<String>, RpcError> {
+    let row = {
+        let store = open_store(context)?;
+        match terminals::find(store.connection(), handle).map_err(selectors::store_error)? {
+            Some(row) => row,
+            None => return Ok(None),
+        }
+    };
+    let Some(pty_id) = row.pty_id.as_deref() else {
+        return Ok(None);
+    };
+    let daemon = connect(context).await?;
+    let snapshot = match daemon.snapshot(pty_id).await {
+        Ok(snapshot) => snapshot,
+        Err(error) if pty_is_missing(&error) => return Ok(None),
+        Err(error) => return Err(pty_error(error)),
+    };
+    let bytes = orca_ptyd::codec::decode(&snapshot.data).unwrap_or_default();
+    let start = bytes.len().saturating_sub(limit);
+    Ok(Some(String::from_utf8_lossy(&bytes[start..]).into_owned()))
+}
+
+/// Close one managed terminal and forget its row. Returns whether a live child
+/// was killed; a missing row is `Ok(false)`.
+pub(crate) async fn close_handle(context: &HandlerContext, handle: &str) -> Result<bool, RpcError> {
+    let row = {
+        let store = open_store(context)?;
+        match terminals::find(store.connection(), handle).map_err(selectors::store_error)? {
+            Some(row) => row,
+            None => return Ok(false),
+        }
+    };
+    let daemon = connect(context).await?;
+    let killed = close_pty(&daemon, &row).await?;
+    {
+        let store = open_store(context)?;
+        release_agent_token(context, &row.handle);
+        terminals::delete(store.connection(), &row.handle).map_err(selectors::store_error)?;
+    }
+    Ok(killed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2097,6 +2205,7 @@ mod tests {
             data_dir: std::path::PathBuf::from("/tmp/orca-rs-env-test"),
             workspaces_dir: std::path::PathBuf::from("/tmp/orca-rs-env-test/workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
             ptyd_systemd_scope: false,
         };
         let worktree = WorktreeRow {
@@ -2211,6 +2320,7 @@ mod tests {
             data_dir: data_dir.to_path_buf(),
             workspaces_dir: data_dir.join("workspaces"),
             hooks: crate::agent_hooks::AgentHooks::detached(),
+            orchestration: std::sync::Arc::new(crate::orchestration::Hub::new()),
             ptyd_systemd_scope: false,
         }
     }

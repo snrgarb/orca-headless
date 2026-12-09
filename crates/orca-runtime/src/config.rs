@@ -22,6 +22,8 @@ pub const DEFAULT_WEBSOCKET_PORT: u16 = 6770;
 /// Default WebSocket bind: loopback, so the listener is off-machine only when
 /// the owner sets a wider `bind`.
 pub const DEFAULT_WEBSOCKET_BIND: &str = "127.0.0.1";
+/// Stock Orca arms auto-release 2 minutes after a worker settles.
+pub const DEFAULT_AUTO_RELEASE_SECONDS: u64 = 120;
 
 /// The optional TOML config file. Every section has defaults, so an empty file
 /// (or no file) is valid. `websocket` is the exception: the transport is off
@@ -51,6 +53,9 @@ pub struct ServerSection {
     /// `KillMode=process` restart must not take the PTY daemon (and with it
     /// every agent PTY) down.
     pub ptyd_systemd_scope: bool,
+    /// How long a settled, unkept worker's terminal is left open before the
+    /// monitor closes it (stock's 2 minute `TWe` delay). Tests shorten it.
+    pub auto_release_seconds: u64,
 }
 
 impl Default for ServerSection {
@@ -61,6 +66,7 @@ impl Default for ServerSection {
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             workspaces_dir: None,
             ptyd_systemd_scope: false,
+            auto_release_seconds: DEFAULT_AUTO_RELEASE_SECONDS,
         }
     }
 }
@@ -195,6 +201,9 @@ impl FileConfig {
         }
         if self.server.max_request_bytes == 0 {
             bail!("server.max_request_bytes must be at least 1");
+        }
+        if self.server.auto_release_seconds == 0 {
+            bail!("server.auto_release_seconds must be at least 1");
         }
         validate_socket_name(&self.server.socket_name)?;
         if let Some(websocket) = &self.websocket {
