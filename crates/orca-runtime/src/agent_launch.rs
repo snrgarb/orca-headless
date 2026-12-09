@@ -657,6 +657,33 @@ const messageText = (info) => {
     .join("")
 }
 
+// A permission request should read like `bash: rm -rf build`, not just the
+// tool kind. v1 carries `patterns`; v2 carries `resources` (strings or
+// objects) and an optional `message`. `permission` itself is sometimes the
+// whole prompt (v1), so it is kept when there is nothing to append.
+const permissionText = (p) => {
+  const kind =
+    typeof p?.permission === "string" && p.permission
+      ? p.permission
+      : typeof p?.action === "string" && p.action
+        ? p.action
+        : "permission"
+  const details = []
+  for (const list of [p?.patterns, p?.resources]) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (typeof item === "string" && item) {
+        details.push(item)
+      } else if (item && typeof item === "object") {
+        const text = item.pattern ?? item.path ?? item.name ?? item.uri
+        if (typeof text === "string" && text) details.push(text)
+      }
+    }
+  }
+  if (typeof p?.message === "string" && p.message) details.push(p.message)
+  return details.length ? `${kind}: ${details.join(", ")}` : kind
+}
+
 export default {
   id: "orca-status",
   async setup(ctx) {
@@ -691,8 +718,9 @@ export default {
           } else if (type === "session.error") {
             await report("stop_failure")
           } else if (type === "permission.asked") {
-            // PermissionV1.Request: { id, sessionID, permission, patterns, … }.
-            await report("permission_request", { prompt: p.permission ?? p.action ?? "" })
+            // v1 PermissionV1.Request: { permission, patterns, … }.
+            // v2: { permission, resources, message, … }.
+            await report("permission_request", { prompt: permissionText(p) })
           } else if (type === "session.text.ended") {
             lastAssistant = p.text ?? lastAssistant
           } else if (type === "message.updated") {
@@ -1192,6 +1220,15 @@ if (busy.hook_event_name !== "working") {
   fail("session.status busy must report working: " + JSON.stringify(busy))
 }
 
+const nowIdle = await reportFor(
+  first,
+  { type: "session.status", data: { status: { type: "idle" } } },
+  "session.status idle",
+)
+if (nowIdle.hook_event_name !== "idle") {
+  fail("session.status idle must report idle: " + JSON.stringify(nowIdle))
+}
+
 // PermissionV1.Request carries the prompt in `permission`.
 const asked = await reportFor(
   first,
@@ -1203,6 +1240,35 @@ if (asked.hook_event_name !== "permission_request") {
 }
 if (asked.prompt !== "Run the bash tool?") {
   fail("permission.asked must carry its prompt: " + JSON.stringify(asked))
+}
+
+// v1 puts the details in `patterns`; v2 in `resources` (and `message`).
+const v1Patterns = await reportFor(
+  first,
+  { type: "permission.asked", data: { permission: "bash", patterns: ["src/**"] } },
+  "permission.asked v1 patterns",
+)
+if (v1Patterns.prompt !== "bash: src/**") {
+  fail("permission.asked must include v1 patterns: " + JSON.stringify(v1Patterns))
+}
+
+const v2Resources = await reportFor(
+  first,
+  {
+    type: "permission.asked",
+    data: {
+      permission: "bash",
+      resources: ["rm -rf build", { path: "dist/**" }],
+      message: "Allow the bash tool?",
+    },
+  },
+  "permission.asked v2 resources",
+)
+if (v2Resources.prompt !== "bash: rm -rf build, dist/**, Allow the bash tool?") {
+  fail(
+    "permission.asked must include v2 resources and message: " +
+      JSON.stringify(v2Resources),
+  )
 }
 
 // SessionV1.Message is role-discriminated under `info`.
