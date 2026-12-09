@@ -401,6 +401,10 @@ curl -sS -X POST "http://127.0.0.1:${ORCA_AGENT_HOOK_PORT}/hook/${agent}" \
 exit 0
 "#;
     write_private_file_if_changed(&path, script)?;
+    // Agents execute the script, they do not source it: a 0600 file fails with
+    // "Permission denied" and no hook ever reaches the runtime.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("executable {}", path.display()))?;
     Ok(path)
 }
 
